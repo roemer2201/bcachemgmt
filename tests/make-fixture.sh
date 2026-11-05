@@ -21,7 +21,7 @@
 # Usage:
 #   make-fixture.sh [-d|--dir DIR] [-v|--verbose]
 #
-# Version: 1.0.0  (2026-08-27)
+# Version: 1.0.1  (2026-11-05)
 
 set -euo pipefail
 
@@ -124,7 +124,8 @@ build_cache_set() {
 
     mkdir -p "${dir}/stats_total" "${dir}/stats_five_minute"
     attr "${dir}/cache_available_percent" "42"
-    attr "${dir}/dirty_data" "1.2G"
+    # No dirty_data here: the kernel does not expose it for a cache set (only
+    # its documentation claims so), and a fake file would hide exactly that.
     attr "${dir}/block_size" "512"
     attr "${dir}/bucket_size" "512.0k"
     attr "${dir}/congested" "0"

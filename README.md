@@ -88,6 +88,13 @@ CACHE SETS
     available       : 42%   dirty: 1.2G   hit ratio: 87% total / 91% 5min
 ```
 
+The `dirty` value of a cache set is the sum over its attached backing
+devices: the kernel exposes `dirty_data` only per backing device, not for
+the cache set (despite what its bcache documentation lists). Because the
+kernel truncates each per-device value to one decimal, the sum is a lower
+bound. Flash-only volumes report no dirty data and are not included. If one
+of the attached devices has no readable value, the sum is shown as `?`.
+
 `--long` adds a detail block per device, including the stable
 `/dev/disk/by-id` name, the backing device UUID and the runtime tunables.
 `--json` emits a stable structure with `null` for unknown values:

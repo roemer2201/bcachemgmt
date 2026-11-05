@@ -45,7 +45,7 @@
 #   bcache-tools are required for "attach -B" only. "wipefs" is also needed
 #   when "attach -B" is used with --force.
 #
-# Version: 2.0.2  (2026-09-25)
+# Version: 2.0.3  (2026-11-05)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -62,7 +62,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.0.2"
+SCRIPT_VERSION="2.0.3"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -633,7 +633,14 @@ collect_cache_set() {
     CSET["${idx}|uuid"]="${uuid}"
     CSET["${idx}|sysfs"]="${dir}"
     CSET["${idx}|available_percent"]="$(sysfs_read "${dir}/cache_available_percent")"
-    CSET["${idx}|dirty_data"]="$(sysfs_read "${dir}/dirty_data")"
+    # CHANGE 2.0.3: dirty_data is no longer read here. The kernel
+    # documentation (Documentation/admin-guide/bcache.rst) lists it for the
+    # cache set, but drivers/md/bcache/sysfs.c only registers it for backing
+    # devices (bch_cached_dev_attrs), so the read always came back empty and
+    # the summary showed "dirty: ?" on every real system. The value is now
+    # the sum over the attached backing devices, see sum_cache_set_dirty().
+    CSET["${idx}|dirty_data"]=""
+    CSET["${idx}|dirty_bytes"]=""
     CSET["${idx}|block_size"]="$(sysfs_read "${dir}/block_size")"
     CSET["${idx}|bucket_size"]="$(sysfs_read "${dir}/bucket_size")"
     CSET["${idx}|congested"]="$(sysfs_read "${dir}/congested")"
@@ -685,6 +692,49 @@ collect_state() {
         target="$(readlink -f -- "${dir}/bcache")"
         if [ ! -e "${target}/cache_mode" ]; then
             FLASH_VOLUMES+=("${dir##*/}")
+        fi
+    done
+
+    # The dirty data of a cache set is derived from its backing devices, so
+    # it can only be computed once all of them have been collected.
+    sum_cache_set_dirty
+}
+
+# Fill in the dirty data of every cache set as the sum over its attached
+# backing devices, in bytes (dirty_bytes) and in the kernel's own size
+# format (dirty_data), so the summary reads like the per-device column.
+#
+# The sum is a lower bound: the kernel truncates each per-device value to one
+# decimal of its unit, so every device can contribute up to 0.1 of a unit
+# less than it holds; hprint_to_min_bytes() therefore takes the smallest
+# value each printed size can stand for. Flash-only volumes do not expose dirty_data at all and
+# cannot be included. If any attached device has no readable value the sum
+# is left empty and reported as unknown, rather than as a smaller number that
+# looks complete. A cache set without attached backing devices holds no
+# dirty data of theirs and reports zero.
+sum_cache_set_dirty() {
+    local cidx bidx bytes total ok
+
+    [ "${#CSET_ORDER[@]}" -gt 0 ] || return 0
+    for cidx in "${CSET_ORDER[@]}"; do
+        total=0
+        ok=1
+        while IFS= read -r bidx; do
+            [ -n "${bidx}" ] || continue
+            bytes="$(hprint_to_min_bytes "${BDEV[${bidx}|dirty_data]}")"
+            if [ -z "${bytes}" ]; then
+                ok=0
+                break
+            fi
+            total=$((total + bytes))
+        done < <(backing_indices_of_set "${CSET[${cidx}|uuid]}")
+
+        if [ "${ok}" -eq 1 ]; then
+            CSET["${cidx}|dirty_bytes"]="${total}"
+            CSET["${cidx}|dirty_data"]="$(bytes_to_hprint "${total}")"
+        else
+            CSET["${cidx}|dirty_bytes"]=""
+            CSET["${cidx}|dirty_data"]=""
         fi
     done
 }
@@ -872,6 +922,67 @@ size_to_bytes() {
     int="$((10#${int}))"
     frac="$((10#${frac}))"
     printf '%s' "$(( (int * 1000 + frac) * mult / 1000 ))"
+}
+
+# Format a byte count the way the kernel prints sizes in sysfs. Prints
+# nothing when the input is not a non-negative integer.
+#
+# This mirrors bch_hprint() in drivers/md/bcache/util.c: divide by 1024 at
+# least once and for as long as more than three digits remain, then print
+# one decimal that is truncated, not rounded ("0.0k", "512.0k", "1.2G"). A
+# value computed by the tool (the dirty data sum of a cache set) thereby
+# looks exactly like the values the kernel reports, and
+# hprint_to_min_bytes() reads it back.
+bytes_to_hprint() {
+    local bytes="${1}"
+    local units="?kMGTPEZY"
+    local u=0 t=0 q
+
+    if [[ ! "${bytes}" =~ ^[0-9]+$ ]]; then
+        printf ''
+        return 0
+    fi
+    q="$((10#${bytes}))"
+    while :; do
+        u=$((u + 1))
+        t=$((q & 1023))
+        q=$((q >> 10))
+        [ "${q}" -ge 1000 ] || break
+    done
+    printf '%s.%s%s' "${q}" "$((t * 10 / 1024))" "${units:${u}:1}"
+}
+
+# Convert a size printed by bch_hprint() to the smallest byte count that the
+# kernel would have printed that way. Anything not in the kernel's format is
+# handed to size_to_bytes(); prints nothing when the input is not understood.
+#
+# size_to_bytes() is not good enough for a sum: it reads "1.2G" as 1.2 times
+# 1024 MiB, which lies just below what the kernel shows as "1.2G" (its
+# decimal is the truncated remainder in 1024ths, so "1.2G" means at least
+# 1 GiB + 205 MiB). Formatted again, the sum of a single device would then
+# read "1.1G". The smallest matching value keeps the sum a true lower bound
+# and makes a single device come out exactly as the kernel printed it.
+# Units stop at P: a value in E or above would overflow bash arithmetic.
+hprint_to_min_bytes() {
+    local raw="${1//[[:space:]]/}"
+    local q d exp base
+
+    if [[ "${raw}" =~ ^([0-9]+)\.([0-9])([kMGTP])$ ]]; then
+        q="$((10#${BASH_REMATCH[1]}))"
+        d="${BASH_REMATCH[2]}"
+        case "${BASH_REMATCH[3]}" in
+            k) exp=1 ;;
+            M) exp=2 ;;
+            G) exp=3 ;;
+            T) exp=4 ;;
+            P) exp=5 ;;
+        esac
+        # base is the size of one 1024th of the printed unit.
+        base=$((1 << (10 * (exp - 1))))
+        printf '%s' "$(( q * base * 1024 + ((d * 1024 + 9) / 10) * base ))"
+    else
+        size_to_bytes "${raw}"
+    fi
 }
 
 # True when a kernel formatted size is zero, whatever unit it carries.
@@ -1463,6 +1574,7 @@ render_status_json() {
             printf '%s, ' "$(json_kv uuid "${CSET[${idx}|uuid]}")"
             printf '%s, ' "$(json_kv_num available_percent "${CSET[${idx}|available_percent]}")"
             printf '%s, ' "$(json_kv dirty_data "${CSET[${idx}|dirty_data]}")"
+            printf '%s, ' "$(json_kv_num dirty_bytes "${CSET[${idx}|dirty_bytes]}")"
             printf '%s, ' "$(json_kv_num block_size "${CSET[${idx}|block_size]}")"
             printf '%s, ' "$(json_kv bucket_size "${CSET[${idx}|bucket_size]}")"
             printf '%s, ' "$(json_kv error_action "${CSET[${idx}|error_action]}")"
