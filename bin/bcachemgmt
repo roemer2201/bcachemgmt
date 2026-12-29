@@ -18,10 +18,10 @@
 # Program flow:
 #   1. Parse arguments (CLI > environment > built-in default) and validate.
 #   2. Verify that the bcache sysfs interface exists.
-#   3. Collect state from sysfs: cache sets, cache devices, backing devices,
+#   3. Build the stable device name map (/dev/disk/by-id) on a live system.
+#   4. Collect state from sysfs: cache sets, cache devices, backing devices,
 #      flash volumes and block devices carrying an unregistered superblock.
-#   4. Enrich the collected data with stable names (/dev/disk/by-id) and with
-#      filesystem usage information (lsblk).
+#      Enrich it with filesystem usage information (lsblk).
 #   5. Run the requested command:
 #        status         -> render the overview (table or JSON)
 #        set-cache-mode -> switch the cache mode of existing backing devices,
@@ -45,7 +45,7 @@
 #   bcache-tools are required for "attach -B" only. "wipefs" is also needed
 #   when "attach -B" is used with --force.
 #
-# Version: 2.1.1  (2026-12-29)
+# Version: 2.1.2  (2026-12-29)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -62,7 +62,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.1.1"
+SCRIPT_VERSION="2.1.2"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -135,11 +135,11 @@ Commands:
 Arguments:
   DEVICE            A registered backing device, given as the bcache device
                     name (bcache0), the kernel name (sdb1), a device path
-                    (/dev/sdb1), any /dev/disk/by-id name or the backing
-                    device UUID.
+                    (/dev/sdb1), any /dev/disk/by-id name or full path, or
+                    the backing device UUID.
   SET               A cache set, given as its UUID or as its cache device
-                    (/dev/nvme0n1p1). May be omitted for "attach" when
-                    exactly one cache set exists.
+                    (/dev/nvme0n1p1 or its by-id name/path). May be omitted
+                    for "attach" when exactly one cache set exists.
 
 General options:
   -j, --json        "status" only: emit machine readable JSON instead of
@@ -506,10 +506,28 @@ declare -gA BYID_KERNEL=()
 # general nvme-* pattern used to catch them, so they ranked the same as the
 # readable model and serial name, and the sort order of the locale decided
 # which of the two was shown.
+#
+# CHANGE 2.1.2: udev keeps the old model/serial link for compatibility.
+# When both names of the same device exist, prefer the one extended by
+# _<namespace-id>, before the optional -partN suffix. A numeric suffix
+# alone is not enough: a hardware serial number can end in digits too.
 byid_rank() {
-    case "${1}" in
+    local name="${1}"
+    local legacy
+    case "${name}" in
         wwn-*|nvme-eui.*|nvme-uuid.*|nvme-nvme.*) printf '50' ;;
-        ata-*|nvme-*|scsi-*|usb-*|mmc-*|virtio-*) printf '10' ;;
+        nvme-*)
+            if [[ "${name}" =~ ^(nvme-.+)_([0-9]+)(-part[0-9]+)?$ ]]; then
+                legacy="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+                if [ -n "${BYID_KERNEL[${name}]:-}" ] \
+                && [ "${BYID_KERNEL[${name}]}" = "${BYID_KERNEL[${legacy}]:-}" ]; then
+                    printf '5'
+                    return 0
+                fi
+            fi
+            printf '10'
+            ;;
+        ata-*|scsi-*|usb-*|mmc-*|virtio-*)        printf '10' ;;
         md-name-*|md-uuid-*)                      printf '20' ;;
         dm-name-*|dm-uuid-*|lvm-pv-uuid-*)        printf '90' ;;
         *)                                        printf '40' ;;
@@ -520,14 +538,26 @@ byid_rank() {
 # by-id names. Only meaningful for the live system, so it is skipped when a
 # captured sysfs tree is used.
 build_byid_map() {
+    local dir="${1:-/dev/disk/by-id}"
     local link name target kernel rank previous
-    [ -d /dev/disk/by-id ] || return 0
-    for link in /dev/disk/by-id/*; do
-        [ -e "${link}" ] || continue
+    local -a names=()
+    BYID_NAME=(); BYID_RANK=(); BYID_KERNEL=()
+    [ -d "${dir}" ] || return 0
+
+    # Collect every link before ranking, so the namespace-qualified names
+    # can be recognized independently of the order of the directory entries.
+    for link in "${dir}"/*; do
+        [ -L "${link}" ] && [ -e "${link}" ] || continue
         name="${link##*/}"
         target="$(readlink -f -- "${link}")" || continue
         kernel="${target##*/}"
         BYID_KERNEL["${name}"]="${kernel}"
+        names+=("${name}")
+    done
+    # Bash 4.2 with nounset needs an explicit guard for empty arrays.
+    [ "${#names[@]}" -gt 0 ] || return 0
+    for name in "${names[@]}"; do
+        kernel="${BYID_KERNEL[${name}]}"
         rank="$(byid_rank "${name}")"
         previous="${BYID_RANK[${kernel}]:-999}"
         if [ "${rank}" -lt "${previous}" ]; then
@@ -1141,8 +1171,14 @@ backing_key_matches() {
         return 0
     fi
     key="${key#/dev/}"
+    # A full by-id path identifies a link, never a label or a kernel name
+    # that merely happens to have the same spelling.
+    if [[ "${key}" == disk/by-id/* ]]; then
+        byid_is_link_of "${key#disk/by-id/}" "${BDEV[${idx}|kernel_name]}"
+        return $?
+    fi
     key="${key#mapper/}"
-    key="${key#disk/by-id/}"
+    [ -n "${key}" ] || return 1
     if [ "${key}" = "${BDEV[${idx}|kernel_name]}" ] \
     || [ "${key}" = "${BDEV[${idx}|bcache_dev]}" ] \
     || [ "${key}" = "${BDEV[${idx}|byid]}" ] \
@@ -1211,18 +1247,23 @@ resolve_one_backing() {
 # Print the index of a cache device matching a key, or nothing.
 resolve_cache_device_index() {
     local key="${1}"
-    local idx
+    local idx byid_only=0
 
     key="${key#/dev/}"
-    key="${key#mapper/}"
-    key="${key#disk/by-id/}"
-    if [ "${#CDEV_ORDER[@]}" -eq 0 ]; then
+    if [[ "${key}" == disk/by-id/* ]]; then
+        byid_only=1
+        key="${key#disk/by-id/}"
+    else
+        key="${key#mapper/}"
+    fi
+    if [ -z "${key}" ] || [ "${#CDEV_ORDER[@]}" -eq 0 ]; then
         return 0
     fi
     for idx in "${CDEV_ORDER[@]}"; do
-        if [ "${key}" = "${CDEV[${idx}|kernel_name]}" ] \
-        || [ "${key}" = "${CDEV[${idx}|byid]}" ] \
-        || byid_is_link_of "${key}" "${CDEV[${idx}|kernel_name]}"; then
+        if byid_is_link_of "${key}" "${CDEV[${idx}|kernel_name]}" \
+        || { [ "${byid_only}" -eq 0 ] && \
+            { [ "${key}" = "${CDEV[${idx}|kernel_name]}" ] \
+            || [ "${key}" = "${CDEV[${idx}|byid]}" ]; }; }; then
             printf '%s' "${idx}"
             return 0
         fi

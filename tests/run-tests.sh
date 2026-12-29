@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.1.1  (2026-12-29)
+# Version: 2.1.2  (2026-12-29)
 
 set -uo pipefail
 
@@ -199,7 +199,7 @@ test_reporting() {
     assert_output_contains "help lists the detach command" "detach"
     assert_output_lacks "help no longer lists doctor" "doctor"
 
-    assert_status "unknown command exits 2" 2 "${BCACHEMGMT}" nonsense
+    assert_status "unknown command exits 2" 2 "${BCACHEMGMT}" nonsense "${COMMON[@]}"
     assert_status "a removed command exits 2" 2 "${BCACHEMGMT}" doctor "${COMMON[@]}"
     assert_status "unknown option exits 2" 2 "${BCACHEMGMT}" status --nonsense
 
@@ -581,6 +581,42 @@ test_byid_rank() {
     assert_equal "rank of a device mapper name" "90" "$(byid_rank dm-name-vg0-root)"
 }
 
+# On current udev, a legacy NVMe model/serial link coexists with the
+# namespace-qualified name. Exercise the actual map builder with symlinks
+# outside /dev; no real disks or privileged operations are needed.
+test_byid_map() {
+    local root dir
+    local legacy="nvme-Example_SSD_SERIAL_123"
+    root="$(mktemp -d "${WORKDIR}/by-id.XXXXXX")"
+    dir="${root}/by-id"
+    mkdir -p "${dir}" "${root}/devices"
+    touch "${root}/devices/nvme0n1" "${root}/devices/nvme0n1p1" \
+        "${root}/devices/nvme0n2"
+    ln -s ../devices/nvme0n1 "${dir}/${legacy}"
+    ln -s ../devices/nvme0n1 "${dir}/${legacy}_1"
+    ln -s ../devices/nvme0n1 "${dir}/nvme-eui.001"
+    ln -s ../devices/nvme0n1p1 "${dir}/${legacy}-part1"
+    ln -s ../devices/nvme0n1p1 "${dir}/${legacy}_1-part1"
+    ln -s ../devices/nvme0n2 "${dir}/${legacy}_2"
+    ln -s ../devices/nvme0n2 "${dir}/nvme-eui.002"
+    ln -s ../devices/missing "${dir}/nvme-missing"
+    build_byid_map "${dir}"
+    assert_equal "namespace-qualified NVMe name is preferred" "${legacy}_1" "$(byid_for nvme0n1)"
+    assert_equal "namespace-qualified partition is preferred" "${legacy}_1-part1" "$(byid_for nvme0n1p1)"
+    assert_equal "other namespace keeps its model name" "${legacy}_2" "$(byid_for nvme0n2)"
+    assert_status "legacy NVMe name still resolves" 0 byid_is_link_of "${legacy}" nvme0n1
+    assert_status "worldwide NVMe name still resolves" 0 byid_is_link_of nvme-eui.001 nvme0n1
+    assert_status "a broken link is ignored" 1 byid_is_link_of nvme-missing missing
+    rm -- "${dir}/${legacy}_1"
+    build_byid_map "${dir}"
+    assert_equal "legacy model name remains the fallback" "${legacy}" "$(byid_for nvme0n1)"
+    assert_status "a removed link no longer resolves after rebuilding" 1 byid_is_link_of "${legacy}_1" nvme0n1
+    mkdir "${root}/empty"
+    build_byid_map "${root}/empty"
+    assert_equal "an empty map has no preferred names" "" "$(byid_for nvme0n1)"
+    assert_status "an empty map has no aliases" 1 byid_is_link_of "${legacy}" nvme0n1
+}
+
 # Every by-id link of a device addresses it, not only the displayed one.
 # The map is filled by hand, because the fixture has no /dev/disk/by-id.
 test_byid_addressing() {
@@ -602,7 +638,25 @@ test_byid_addressing() {
         "$(resolve_cache_device_index nvme-eui.002538b111b2c3d4-part1)"
     assert_equal "a backing by-id name is no cache device" "" \
         "$(resolve_cache_device_index wwn-0x5002538f12345678-part1)"
+    # An explicit by-id path must refer to the actual link, not an
+    # unrelated label or a kernel name with the same spelling.
+    BDEV["1|label"]="wwn-0x5002538f12345678-part1"
+    assert_equal "explicit backing by-id path ignores a different device label" "0" \
+        "$(resolve_backing_indices /dev/disk/by-id/wwn-0x5002538f12345678-part1)"
+    assert_status "ambiguous bare by-id name is refused" 1 resolve_one_backing wwn-0x5002538f12345678-part1
+    BDEV["1|label"]="nvme-eui.002538b111b2c3d4-part1"
+    assert_equal "cache by-id path cannot select a backing label" "" \
+        "$(resolve_backing_indices /dev/disk/by-id/nvme-eui.002538b111b2c3d4-part1)"
+    assert_equal "nonexistent backing by-id path is not a kernel name" "" \
+        "$(resolve_backing_indices /dev/disk/by-id/sdb1)"
+    assert_equal "nonexistent cache by-id path is not a kernel name" "" \
+        "$(resolve_cache_device_index /dev/disk/by-id/nvme0n1p1)"
+    assert_equal "explicit cache by-id path resolves" "0" \
+        "$(resolve_cache_device_index /dev/disk/by-id/nvme-eui.002538b111b2c3d4-part1)"
+    assert_equal "explicit cache by-id path resolves its cache set" "${CDEV[0|cache_set]}" \
+        "$(resolve_cache_set_uuid /dev/disk/by-id/nvme-eui.002538b111b2c3d4-part1)"
     BYID_KERNEL=()
+    recollect
 }
 
 # Reading a multiple-choice attribute must yield the selected word, and the
@@ -1065,6 +1119,7 @@ main() {
     load_script
     test_size_normalization
     test_byid_rank
+    test_byid_map
     test_collection
     test_byid_addressing
     test_cache_set_dirty

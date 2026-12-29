@@ -67,7 +67,10 @@ A cache set (`SET`) is named by its UUID or by its cache device, for example
 
 Prefer a by-id name or a UUID in anything you automate: the `bcacheN`
 numbering depends on the order the devices are registered in and can change
-across a reboot.
+across a reboot. For NVMe, the displayed model/serial name includes the
+namespace ID when the matching legacy and namespace-qualified links coexist.
+Use the full `/dev/disk/by-id/...` path if a bare by-id name is ambiguous
+with a backing device label. All existing by-id aliases remain accepted.
 
 ## status
 
@@ -110,7 +113,9 @@ bcachemgmt status --json | jq -r '.backing_devices[] | "\(.bcache_device) \(.cac
 ```
 
 `dirty_bytes` and `block_size` are numbers in bytes, `writeback_rate` is a
-number in bytes per second. The other sizes (`dirty_data`, `bucket_size`,
+number in bytes per second (the configured writeback rate, not measured
+throughput). These values are lower bounds if the kernel's human-readable
+output has been truncated. The other sizes (`dirty_data`, `bucket_size`,
 `sequential_cutoff`, `bypassed`) are strings in the format of the kernel,
 for example `"512.0k"`.
 
