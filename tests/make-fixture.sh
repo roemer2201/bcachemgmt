@@ -21,7 +21,7 @@
 # Usage:
 #   make-fixture.sh [-d|--dir DIR] [-v|--verbose]
 #
-# Version: 1.0.1  (2026-11-05)
+# Version: 1.0.2  (2026-12-29)
 
 set -euo pipefail
 
@@ -126,9 +126,11 @@ build_cache_set() {
     attr "${dir}/cache_available_percent" "42"
     # No dirty_data here: the kernel does not expose it for a cache set (only
     # its documentation claims so), and a fake file would hide exactly that.
-    attr "${dir}/block_size" "512"
+    # Sizes carry a unit, exactly as the kernel prints them (sysfs_hprint). A
+    # plain "512" here once hid that the JSON output could not read "0.5k".
+    attr "${dir}/block_size" "0.5k"
     attr "${dir}/bucket_size" "512.0k"
-    attr "${dir}/congested" "0"
+    attr "${dir}/congested" "0.0k"
     attr "${dir}/errors" "[unregister] panic"
     attr "${dir}/io_error_limit" "8"
     attr "${dir}/synchronous" "0"
@@ -157,7 +159,7 @@ build_backing_cached() {
     attr "${dir}/writeback_running" "1"
     attr "${dir}/writeback_delay" "30"
     attr "${dir}/writeback_metadata" "1"
-    attr "${dir}/writeback_rate" "0"
+    attr "${dir}/writeback_rate" "4.0k"
     attr "${dir}/backing_dev_uuid" "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     attr "${dir}/stats_total/cache_hit_ratio" "87"
     attr "${dir}/stats_five_minute/cache_hit_ratio" "91"
@@ -206,7 +208,7 @@ build_cache_device() {
     mkdir -p "${dir}"
     attr "${dir}/nbuckets" "1024"
     attr "${dir}/bucket_size" "512.0k"
-    attr "${dir}/block_size" "512"
+    attr "${dir}/block_size" "0.5k"
     attr "${dir}/written" "12.4G"
     attr "${dir}/io_errors" "0"
     attr "${dir}/discard" "1"

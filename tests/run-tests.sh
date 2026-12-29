@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.1.0  (2026-12-29)
+# Version: 2.1.2  (2026-12-29)
 
 set -uo pipefail
 
@@ -199,7 +199,7 @@ test_reporting() {
     assert_output_contains "help lists the detach command" "detach"
     assert_output_lacks "help no longer lists doctor" "doctor"
 
-    assert_status "unknown command exits 2" 2 "${BCACHEMGMT}" nonsense
+    assert_status "unknown command exits 2" 2 "${BCACHEMGMT}" nonsense "${COMMON[@]}"
     assert_status "a removed command exits 2" 2 "${BCACHEMGMT}" doctor "${COMMON[@]}"
     assert_status "unknown option exits 2" 2 "${BCACHEMGMT}" status --nonsense
 
@@ -231,6 +231,17 @@ test_reporting() {
     assert_status "status --json for the dirty sum exits 0" 0 "${BCACHEMGMT}" status "${COMMON[@]}" --json
     assert_output_contains "json carries the dirty sum" '"dirty_data": "1.2G"'
     assert_output_contains "json carries the dirty bytes" '"dirty_bytes": 1288699904'
+
+    # The kernel prints these with a unit ("0.5k", "4.0k"); the JSON output
+    # has to carry them as numbers, not as null. The neighbouring field tells
+    # the cache set and the cache device apart.
+    assert_output_contains "json carries the cache set block size in bytes" \
+        '"dirty_bytes": 1288699904, "block_size": 512'
+    assert_output_contains "json carries the cache device block size in bytes" \
+        '"bucket_size": "512.0k", "block_size": 512'
+    assert_output_contains "json carries the writeback rate in bytes" '"writeback_rate": 4096'
+    # bcache1 has no writeback_rate in the fixture: still null, not zero.
+    assert_output_contains "json keeps a missing writeback rate null" '"writeback_rate": null'
 }
 
 # Nothing may be written while the tool is pointed at a captured tree, and a
@@ -542,10 +553,110 @@ test_size_normalization() {
     # at 922k, which it prints as "922.0k".
     assert_equal "min bytes of 0.9M"        "1024000"    "$(hprint_to_min_bytes 0.9M)"
     assert_equal "min bytes of 0.9G"        "1048576000" "$(hprint_to_min_bytes 0.9G)"
+
+    # The same values as JSON members.
+    assert_equal "json bytes of 0.5k"       '"x": 512'  "$(json_kv_bytes x 0.5k)"
+    assert_equal "json bytes of 4.0k"       '"x": 4096' "$(json_kv_bytes x 4.0k)"
+    assert_equal "json bytes of 0.0k"       '"x": 0'    "$(json_kv_bytes x 0.0k)"
+    assert_equal "json bytes of plain 512"  '"x": 512'  "$(json_kv_bytes x 512)"
+    assert_equal "json bytes of nothing"    '"x": null' "$(json_kv_bytes x '')"
+
     local s
     for s in 0.0k 0.9k 1.2G 9.9M 999.9k 512.0k 3.7T 0.9M 0.9G 0.9T 0.9P; do
         assert_equal "round trip of ${s}" "${s}" "$(bytes_to_hprint "$(hprint_to_min_bytes "${s}")")"
     done
+}
+
+# A device usually has several /dev/disk/by-id links. The readable one with
+# model and serial number has to win over the worldwide identifiers, which for
+# NVMe share the "nvme-" prefix with it. Lower ranks win.
+test_byid_rank() {
+    assert_equal "rank of an NVMe model name"  "10" "$(byid_rank nvme-Samsung_SSD_980_PRO_1TB_S5GXNX0R123456)"
+    assert_equal "rank of an NVMe partition"   "10" "$(byid_rank nvme-Samsung_SSD_980_PRO_1TB_S5GXNX0R123456-part1)"
+    assert_equal "rank of an ATA model name"   "10" "$(byid_rank ata-Samsung_SSD_870_S5Y2NJ0R123456)"
+    assert_equal "rank of an NVMe EUI"         "50" "$(byid_rank nvme-eui.002538b111b2c3d4)"
+    assert_equal "rank of an NVMe UUID"        "50" "$(byid_rank nvme-uuid.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee)"
+    assert_equal "rank of a composed NVMe id"  "50" "$(byid_rank nvme-nvme.144d-53354758-53616d73756e67-00000001)"
+    assert_equal "rank of a WWN"               "50" "$(byid_rank wwn-0x5002538f12345678)"
+    assert_equal "rank of a device mapper name" "90" "$(byid_rank dm-name-vg0-root)"
+}
+
+# On current udev, a legacy NVMe model/serial link coexists with the
+# namespace-qualified name. Exercise the actual map builder with symlinks
+# outside /dev; no real disks or privileged operations are needed.
+test_byid_map() {
+    local root dir
+    local legacy="nvme-Example_SSD_SERIAL_123"
+    root="$(mktemp -d "${WORKDIR}/by-id.XXXXXX")"
+    dir="${root}/by-id"
+    mkdir -p "${dir}" "${root}/devices"
+    touch "${root}/devices/nvme0n1" "${root}/devices/nvme0n1p1" \
+        "${root}/devices/nvme0n2"
+    ln -s ../devices/nvme0n1 "${dir}/${legacy}"
+    ln -s ../devices/nvme0n1 "${dir}/${legacy}_1"
+    ln -s ../devices/nvme0n1 "${dir}/nvme-eui.001"
+    ln -s ../devices/nvme0n1p1 "${dir}/${legacy}-part1"
+    ln -s ../devices/nvme0n1p1 "${dir}/${legacy}_1-part1"
+    ln -s ../devices/nvme0n2 "${dir}/${legacy}_2"
+    ln -s ../devices/nvme0n2 "${dir}/nvme-eui.002"
+    ln -s ../devices/missing "${dir}/nvme-missing"
+    build_byid_map "${dir}"
+    assert_equal "namespace-qualified NVMe name is preferred" "${legacy}_1" "$(byid_for nvme0n1)"
+    assert_equal "namespace-qualified partition is preferred" "${legacy}_1-part1" "$(byid_for nvme0n1p1)"
+    assert_equal "other namespace keeps its model name" "${legacy}_2" "$(byid_for nvme0n2)"
+    assert_status "legacy NVMe name still resolves" 0 byid_is_link_of "${legacy}" nvme0n1
+    assert_status "worldwide NVMe name still resolves" 0 byid_is_link_of nvme-eui.001 nvme0n1
+    assert_status "a broken link is ignored" 1 byid_is_link_of nvme-missing missing
+    rm -- "${dir}/${legacy}_1"
+    build_byid_map "${dir}"
+    assert_equal "legacy model name remains the fallback" "${legacy}" "$(byid_for nvme0n1)"
+    assert_status "a removed link no longer resolves after rebuilding" 1 byid_is_link_of "${legacy}_1" nvme0n1
+    mkdir "${root}/empty"
+    build_byid_map "${root}/empty"
+    assert_equal "an empty map has no preferred names" "" "$(byid_for nvme0n1)"
+    assert_status "an empty map has no aliases" 1 byid_is_link_of "${legacy}" nvme0n1
+}
+
+# Every by-id link of a device addresses it, not only the displayed one.
+# The map is filled by hand, because the fixture has no /dev/disk/by-id.
+test_byid_addressing() {
+    recollect
+    BYID_KERNEL=(
+        ["wwn-0x5002538f12345678-part1"]="sdb1"
+        ["wwn-0x5002538f12345678"]="sdb"
+        ["nvme-eui.002538b111b2c3d4-part1"]="nvme0n1p1"
+    )
+    assert_equal "a by-id name addresses its backing device" "0" \
+        "$(resolve_backing_indices wwn-0x5002538f12345678-part1)"
+    assert_equal "a by-id path addresses its backing device" "0" \
+        "$(resolve_backing_indices /dev/disk/by-id/wwn-0x5002538f12345678-part1)"
+    assert_equal "the by-id name of the whole disk does not match" "" \
+        "$(resolve_backing_indices wwn-0x5002538f12345678)"
+    assert_equal "an unknown by-id name does not match" "" \
+        "$(resolve_backing_indices wwn-0x0000000000000000)"
+    assert_equal "a by-id name addresses its cache device" "0" \
+        "$(resolve_cache_device_index nvme-eui.002538b111b2c3d4-part1)"
+    assert_equal "a backing by-id name is no cache device" "" \
+        "$(resolve_cache_device_index wwn-0x5002538f12345678-part1)"
+    # An explicit by-id path must refer to the actual link, not an
+    # unrelated label or a kernel name with the same spelling.
+    BDEV["1|label"]="wwn-0x5002538f12345678-part1"
+    assert_equal "explicit backing by-id path ignores a different device label" "0" \
+        "$(resolve_backing_indices /dev/disk/by-id/wwn-0x5002538f12345678-part1)"
+    assert_status "ambiguous bare by-id name is refused" 1 resolve_one_backing wwn-0x5002538f12345678-part1
+    BDEV["1|label"]="nvme-eui.002538b111b2c3d4-part1"
+    assert_equal "cache by-id path cannot select a backing label" "" \
+        "$(resolve_backing_indices /dev/disk/by-id/nvme-eui.002538b111b2c3d4-part1)"
+    assert_equal "nonexistent backing by-id path is not a kernel name" "" \
+        "$(resolve_backing_indices /dev/disk/by-id/sdb1)"
+    assert_equal "nonexistent cache by-id path is not a kernel name" "" \
+        "$(resolve_cache_device_index /dev/disk/by-id/nvme0n1p1)"
+    assert_equal "explicit cache by-id path resolves" "0" \
+        "$(resolve_cache_device_index /dev/disk/by-id/nvme-eui.002538b111b2c3d4-part1)"
+    assert_equal "explicit cache by-id path resolves its cache set" "${CDEV[0|cache_set]}" \
+        "$(resolve_cache_set_uuid /dev/disk/by-id/nvme-eui.002538b111b2c3d4-part1)"
+    BYID_KERNEL=()
+    recollect
 }
 
 # Reading a multiple-choice attribute must yield the selected word, and the
@@ -1007,7 +1118,10 @@ main() {
     # The white box tests replace this shell's globals, so they run last.
     load_script
     test_size_normalization
+    test_byid_rank
+    test_byid_map
     test_collection
+    test_byid_addressing
     test_cache_set_dirty
     test_set_cache_mode_write
     test_attach_detach_write
