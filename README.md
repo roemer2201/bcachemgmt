@@ -113,11 +113,11 @@ bcachemgmt status --json | jq -r '.backing_devices[] | "\(.bcache_device) \(.cac
 ```
 
 `dirty_bytes` and `block_size` are numbers in bytes, `writeback_rate` is a
-number in bytes per second (the configured writeback rate, not measured
-throughput). These values are lower bounds if the kernel's human-readable
-output has been truncated. The other sizes (`dirty_data`, `bucket_size`,
-`sequential_cutoff`, `bypassed`) are strings in the format of the kernel,
-for example `"512.0k"`.
+number in bytes per second (the rate bcache currently throttles background
+writeback to, not measured throughput). These values are lower bounds if the
+kernel's human-readable output has been truncated. The other sizes
+(`dirty_data`, `bucket_size`, `sequential_cutoff`, `bypassed`) are strings in
+the format of the kernel, for example `"512.0k"`.
 
 ## set-cache-mode
 

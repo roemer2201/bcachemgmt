@@ -536,27 +536,30 @@ byid_rank() {
 
 # Build the reverse map kernel name -> preferred by-id name, and the map of all
 # by-id names. Only meaningful for the live system, so it is skipped when a
-# captured sysfs tree is used.
+# captured sysfs tree is used. The directory is an argument so that the tests
+# can point it at links of their own.
 build_byid_map() {
-    local dir="${1:-/dev/disk/by-id}"
+    local dir="${1}"
     local link name target kernel rank previous
-    local -a names=()
+    local -a found_links=()
     BYID_NAME=(); BYID_RANK=(); BYID_KERNEL=()
     [ -d "${dir}" ] || return 0
 
     # Collect every link before ranking, so the namespace-qualified names
     # can be recognized independently of the order of the directory entries.
     for link in "${dir}"/*; do
-        [ -L "${link}" ] && [ -e "${link}" ] || continue
+        [ -L "${link}" ] || continue
+        # A link whose device is gone.
+        [ -e "${link}" ] || continue
         name="${link##*/}"
         target="$(readlink -f -- "${link}")" || continue
         kernel="${target##*/}"
         BYID_KERNEL["${name}"]="${kernel}"
-        names+=("${name}")
+        found_links+=("${name}")
     done
     # Bash 4.2 with nounset needs an explicit guard for empty arrays.
-    [ "${#names[@]}" -gt 0 ] || return 0
-    for name in "${names[@]}"; do
+    [ "${#found_links[@]}" -gt 0 ] || return 0
+    for name in "${found_links[@]}"; do
         kernel="${BYID_KERNEL[${name}]}"
         rank="$(byid_rank "${name}")"
         previous="${BYID_RANK[${kernel}]:-999}"
@@ -2788,7 +2791,7 @@ main() {
 
     # Collect everything once; every command works on the same snapshot.
     if [ "${LIVE_SYSTEM}" -eq 1 ]; then
-        build_byid_map
+        build_byid_map /dev/disk/by-id
     fi
     collect_state
     collect_unregistered
