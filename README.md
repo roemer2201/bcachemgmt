@@ -95,6 +95,12 @@ kernel truncates each per-device value to one decimal, the sum is a lower
 bound. Flash-only volumes report no dirty data and are not included. If one
 of the attached devices has no readable value, the sum is shown as `?`.
 
+The value says nothing about backing devices that are not attached right now.
+A backing device that was stopped, or whose disk is missing, can still have
+dirty data in the cache, and the kernel does not report it. A cache set
+without any attached backing device therefore also shows `?` instead of zero.
+Do not wipe a cache device based on this value alone.
+
 `--long` adds a detail block per device, including the stable
 `/dev/disk/by-id` name, the backing device UUID and the runtime tunables.
 `--json` emits a stable structure with `null` for unknown values:

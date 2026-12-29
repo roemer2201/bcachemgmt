@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.0.3  (2026-11-05)
+# Version: 2.1.0  (2026-12-29)
 
 set -uo pipefail
 
@@ -535,10 +535,15 @@ test_size_normalization() {
     assert_equal "min bytes of 1.2G"        "1288699904" "$(hprint_to_min_bytes 1.2G)"
     assert_equal "min bytes of 0.0k"        "0"          "$(hprint_to_min_bytes 0.0k)"
     assert_equal "min bytes of 512.0k"      "524288"     "$(hprint_to_min_bytes 512.0k)"
+    assert_equal "min bytes of 0.9k"        "922"        "$(hprint_to_min_bytes 0.9k)"
     assert_equal "min bytes of plain bytes" "4096"       "$(hprint_to_min_bytes 4096)"
     assert_equal "min bytes of garbage"     ""           "$(hprint_to_min_bytes lots)"
+    # The kernel changes the unit at 1000, so "0.9M" starts at 1000k and not
+    # at 922k, which it prints as "922.0k".
+    assert_equal "min bytes of 0.9M"        "1024000"    "$(hprint_to_min_bytes 0.9M)"
+    assert_equal "min bytes of 0.9G"        "1048576000" "$(hprint_to_min_bytes 0.9G)"
     local s
-    for s in 0.0k 0.9k 1.2G 9.9M 999.9k 512.0k 3.7T; do
+    for s in 0.0k 0.9k 1.2G 9.9M 999.9k 512.0k 3.7T 0.9M 0.9G 0.9T 0.9P; do
         assert_equal "round trip of ${s}" "${s}" "$(bytes_to_hprint "$(hprint_to_min_bytes "${s}")")"
     done
 }
@@ -581,12 +586,21 @@ test_cache_set_dirty() {
     assert_equal "an unreadable device makes the sum unknown" "" "${CSET[0|dirty_data]}"
     assert_equal "an unreadable device leaves no byte count" "" "${CSET[0|dirty_bytes]}"
 
-    # A detached device does not count, and an empty set holds nothing.
+    # A detached device does not count. A set without any attached device is
+    # unknown, not zero: it can still hold the dirty data of a backing device
+    # that was stopped or is missing, and sysfs does not show that.
     recollect
     BDEV["0|cache_set"]=""
     sum_cache_set_dirty
-    assert_equal "a set without backing devices reports zero" "0.0k" "${CSET[0|dirty_data]}"
-    assert_equal "a set without backing devices has zero bytes" "0" "${CSET[0|dirty_bytes]}"
+    assert_equal "a set without backing devices is unknown" "" "${CSET[0|dirty_data]}"
+    assert_equal "a set without backing devices has no byte count" "" "${CSET[0|dirty_bytes]}"
+
+    # An attached device without dirty data is a real zero.
+    recollect
+    BDEV["0|dirty_data"]="0.0k"
+    sum_cache_set_dirty
+    assert_equal "a clean attached device reports zero" "0.0k" "${CSET[0|dirty_data]}"
+    assert_equal "a clean attached device has zero bytes" "0" "${CSET[0|dirty_bytes]}"
 
     recollect
 }
