@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.0.2  (2026-09-25)
+# Version: 2.1.0  (2026-12-29)
 
 set -uo pipefail
 
@@ -221,6 +221,16 @@ test_reporting() {
 
     assert_status "status --json exits 0" 0 "${BCACHEMGMT}" status "${COMMON[@]}" --json
     assert_output_contains "json contains the cache mode" '"cache_mode": "writeback"'
+
+    # The kernel has no dirty_data for a cache set; the summary must show
+    # the sum over the attached backing devices instead of "?". Only bcache0
+    # is attached, so the sum equals its own value.
+    assert_status "status for the dirty sum exits 0" 0 "${BCACHEMGMT}" status "${COMMON[@]}"
+    assert_output_contains "the cache set dirty data is summed" "dirty: 1.2G"
+    assert_output_lacks "the cache set dirty data is not unknown" "dirty: ?"
+    assert_status "status --json for the dirty sum exits 0" 0 "${BCACHEMGMT}" status "${COMMON[@]}" --json
+    assert_output_contains "json carries the dirty sum" '"dirty_data": "1.2G"'
+    assert_output_contains "json carries the dirty bytes" '"dirty_bytes": 1288699904'
 }
 
 # Nothing may be written while the tool is pointed at a captured tree, and a
@@ -509,6 +519,33 @@ test_size_normalization() {
 
     if size_is_zero "0.0k"; then report 1 "0.0k counts as zero" ""; else report 0 "0.0k counts as zero" "not detected"; fi
     if size_is_zero "1.2G"; then report 0 "1.2G is not zero" "wrongly detected"; else report 1 "1.2G is not zero" ""; fi
+
+    # The kernel's own formatting (bch_hprint): at least one division, a
+    # truncated decimal in 1024ths, and a switch of unit at 1000.
+    assert_equal "hprint of zero"           "0.0k"   "$(bytes_to_hprint 0)"
+    assert_equal "hprint below one k"       "0.9k"   "$(bytes_to_hprint 1023)"
+    assert_equal "hprint of one M"          "1.0M"   "$(bytes_to_hprint 1048576)"
+    assert_equal "hprint switches at 1000"  "0.9M"   "$(bytes_to_hprint 1024000)"
+    assert_equal "hprint keeps 999k"        "999.0k" "$(bytes_to_hprint 1022976)"
+    assert_equal "hprint truncates"         "1.1G"   "$(bytes_to_hprint 1288490188)"
+    assert_equal "hprint rejects garbage"   ""       "$(bytes_to_hprint lots)"
+
+    # Reading a kernel size back must give the smallest value that prints
+    # the same way, so a single device survives the round trip unchanged.
+    assert_equal "min bytes of 1.2G"        "1288699904" "$(hprint_to_min_bytes 1.2G)"
+    assert_equal "min bytes of 0.0k"        "0"          "$(hprint_to_min_bytes 0.0k)"
+    assert_equal "min bytes of 512.0k"      "524288"     "$(hprint_to_min_bytes 512.0k)"
+    assert_equal "min bytes of 0.9k"        "922"        "$(hprint_to_min_bytes 0.9k)"
+    assert_equal "min bytes of plain bytes" "4096"       "$(hprint_to_min_bytes 4096)"
+    assert_equal "min bytes of garbage"     ""           "$(hprint_to_min_bytes lots)"
+    # The kernel changes the unit at 1000, so "0.9M" starts at 1000k and not
+    # at 922k, which it prints as "922.0k".
+    assert_equal "min bytes of 0.9M"        "1024000"    "$(hprint_to_min_bytes 0.9M)"
+    assert_equal "min bytes of 0.9G"        "1048576000" "$(hprint_to_min_bytes 0.9G)"
+    local s
+    for s in 0.0k 0.9k 1.2G 9.9M 999.9k 512.0k 3.7T 0.9M 0.9G 0.9T 0.9P; do
+        assert_equal "round trip of ${s}" "${s}" "$(bytes_to_hprint "$(hprint_to_min_bytes "${s}")")"
+    done
 }
 
 # Reading a multiple-choice attribute must yield the selected word, and the
@@ -526,6 +563,46 @@ test_collection() {
     # The block size handed to make-bcache for a fresh disk comes from here.
     assert_equal "the cache set block size is read in bytes" "512" \
         "$(cache_set_block_bytes 5a3c1f2e-8b7d-4c11-9a2f-000000000001)"
+}
+
+# The dirty data of a cache set is the sum over its attached backing
+# devices. The fixture attaches only bcache0, so the other cases are set up
+# by editing the collected state and summing again.
+test_cache_set_dirty() {
+    recollect
+    assert_equal "one attached device sums to its own value" "1.2G" "${CSET[0|dirty_data]}"
+    assert_equal "the sum is also kept in bytes" "1288699904" "${CSET[0|dirty_bytes]}"
+
+    # A second attached device is added to the sum.
+    BDEV["1|cache_set"]="${CSET[0|uuid]}"
+    BDEV["1|dirty_data"]="512.0M"
+    sum_cache_set_dirty
+    assert_equal "two attached devices are added" "1.7G" "${CSET[0|dirty_data]}"
+    assert_equal "two attached devices in bytes" "1825570816" "${CSET[0|dirty_bytes]}"
+
+    # One unreadable value makes the whole sum unknown, not smaller.
+    BDEV["1|dirty_data"]=""
+    sum_cache_set_dirty
+    assert_equal "an unreadable device makes the sum unknown" "" "${CSET[0|dirty_data]}"
+    assert_equal "an unreadable device leaves no byte count" "" "${CSET[0|dirty_bytes]}"
+
+    # A detached device does not count. A set without any attached device is
+    # unknown, not zero: it can still hold the dirty data of a backing device
+    # that was stopped or is missing, and sysfs does not show that.
+    recollect
+    BDEV["0|cache_set"]=""
+    sum_cache_set_dirty
+    assert_equal "a set without backing devices is unknown" "" "${CSET[0|dirty_data]}"
+    assert_equal "a set without backing devices has no byte count" "" "${CSET[0|dirty_bytes]}"
+
+    # An attached device without dirty data is a real zero.
+    recollect
+    BDEV["0|dirty_data"]="0.0k"
+    sum_cache_set_dirty
+    assert_equal "a clean attached device reports zero" "0.0k" "${CSET[0|dirty_data]}"
+    assert_equal "a clean attached device has zero bytes" "0" "${CSET[0|dirty_bytes]}"
+
+    recollect
 }
 
 # The write half of "set-cache-mode", exercised one level below the guard
@@ -931,6 +1008,7 @@ main() {
     load_script
     test_size_normalization
     test_collection
+    test_cache_set_dirty
     test_set_cache_mode_write
     test_attach_detach_write
     test_attach_verification
