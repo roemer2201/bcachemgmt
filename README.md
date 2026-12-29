@@ -58,7 +58,7 @@ ways:
 ```
 bcache0                               the bcache device name
 sdb1  or  /dev/sdb1                   the backing device
-ata-Samsung_SSD_870_S5Y2NJ0R123456    a /dev/disk/by-id name
+ata-Samsung_SSD_870_S5Y2NJ0R123456    any /dev/disk/by-id name
 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee  the backing device UUID
 ```
 

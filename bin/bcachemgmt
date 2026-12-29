@@ -135,7 +135,7 @@ Commands:
 Arguments:
   DEVICE            A registered backing device, given as the bcache device
                     name (bcache0), the kernel name (sdb1), a device path
-                    (/dev/sdb1), a /dev/disk/by-id name or the backing
+                    (/dev/sdb1), any /dev/disk/by-id name or the backing
                     device UUID.
   SET               A cache set, given as its UUID or as its cache device
                     (/dev/nvme0n1p1). May be omitted for "attach" when
@@ -492,21 +492,33 @@ dev_path_for() {
 declare -gA BYID_NAME=()
 declare -gA BYID_RANK=()
 
+# Every by-id link name -> kernel name. BYID_NAME only keeps the one name that
+# is displayed, but any of them may be used to address a device.
+declare -gA BYID_KERNEL=()
+
 # Rank a by-id link so the most useful identifier wins when a device has
 # several. Lower is better: hardware identifiers beat generic ones, and
 # device mapper or LVM specific links are the last resort.
+#
+# CHANGE 2.1.1: the worldwide identifiers have to be matched first. udev also
+# creates nvme-<wwid> links, and the kernel builds the wwid as "eui.", "uuid."
+# or "nvme." plus hex digits (wwid_show() in drivers/nvme/host/sysfs.c). The
+# general nvme-* pattern used to catch them, so they ranked the same as the
+# readable model and serial name, and the sort order of the locale decided
+# which of the two was shown.
 byid_rank() {
     case "${1}" in
+        wwn-*|nvme-eui.*|nvme-uuid.*|nvme-nvme.*) printf '50' ;;
         ata-*|nvme-*|scsi-*|usb-*|mmc-*|virtio-*) printf '10' ;;
         md-name-*|md-uuid-*)                      printf '20' ;;
-        wwn-*|nvme-eui.*)                         printf '50' ;;
         dm-name-*|dm-uuid-*|lvm-pv-uuid-*)        printf '90' ;;
         *)                                        printf '40' ;;
     esac
 }
 
-# Build the reverse map kernel name -> preferred by-id name. Only meaningful
-# for the live system, so it is skipped when a captured sysfs tree is used.
+# Build the reverse map kernel name -> preferred by-id name, and the map of all
+# by-id names. Only meaningful for the live system, so it is skipped when a
+# captured sysfs tree is used.
 build_byid_map() {
     local link name target kernel rank previous
     [ -d /dev/disk/by-id ] || return 0
@@ -515,6 +527,7 @@ build_byid_map() {
         name="${link##*/}"
         target="$(readlink -f -- "${link}")" || continue
         kernel="${target##*/}"
+        BYID_KERNEL["${name}"]="${kernel}"
         rank="$(byid_rank "${name}")"
         previous="${BYID_RANK[${kernel}]:-999}"
         if [ "${rank}" -lt "${previous}" ]; then
@@ -527,6 +540,17 @@ build_byid_map() {
 # Look up the stable name of a kernel device, empty when none is known.
 byid_for() {
     printf '%s' "${BYID_NAME[${1}]:-}"
+}
+
+# True when a by-id name (without its directory) is one of the links of a
+# kernel device. Matching all links and not only the displayed one keeps a
+# name in a script or cron job valid when the preferred name changes.
+byid_is_link_of() {
+    local name="${1}"
+    local kernel="${2}"
+
+    [ -n "${name}" ] || return 1
+    [ "${BYID_KERNEL[${name}]:-}" = "${kernel}" ]
 }
 
 # ==========================================================================
@@ -1106,7 +1130,7 @@ run_external() {
 
 # Decide whether a backing device matches a key given by the user. Accepted
 # forms: the bcache device name (bcache0), the
-# kernel name (sdb1), a device path (/dev/sdb1, /dev/mapper/x), a
+# kernel name (sdb1), a device path (/dev/sdb1, /dev/mapper/x), any
 # /dev/disk/by-id name, the backing device UUID, the bcache label, and the
 # wildcard "all".
 backing_key_matches() {
@@ -1122,6 +1146,7 @@ backing_key_matches() {
     if [ "${key}" = "${BDEV[${idx}|kernel_name]}" ] \
     || [ "${key}" = "${BDEV[${idx}|bcache_dev]}" ] \
     || [ "${key}" = "${BDEV[${idx}|byid]}" ] \
+    || byid_is_link_of "${key}" "${BDEV[${idx}|kernel_name]}" \
     || [ "${key}" = "${BDEV[${idx}|backing_dev_uuid]}" ] \
     || [ "${key}" = "${BDEV[${idx}|label]}" ]; then
         return 0
@@ -1196,7 +1221,8 @@ resolve_cache_device_index() {
     fi
     for idx in "${CDEV_ORDER[@]}"; do
         if [ "${key}" = "${CDEV[${idx}|kernel_name]}" ] \
-        || [ "${key}" = "${CDEV[${idx}|byid]}" ]; then
+        || [ "${key}" = "${CDEV[${idx}|byid]}" ] \
+        || byid_is_link_of "${key}" "${CDEV[${idx}|kernel_name]}"; then
             printf '%s' "${idx}"
             return 0
         fi

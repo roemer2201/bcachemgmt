@@ -567,6 +567,44 @@ test_size_normalization() {
     done
 }
 
+# A device usually has several /dev/disk/by-id links. The readable one with
+# model and serial number has to win over the worldwide identifiers, which for
+# NVMe share the "nvme-" prefix with it. Lower ranks win.
+test_byid_rank() {
+    assert_equal "rank of an NVMe model name"  "10" "$(byid_rank nvme-Samsung_SSD_980_PRO_1TB_S5GXNX0R123456)"
+    assert_equal "rank of an NVMe partition"   "10" "$(byid_rank nvme-Samsung_SSD_980_PRO_1TB_S5GXNX0R123456-part1)"
+    assert_equal "rank of an ATA model name"   "10" "$(byid_rank ata-Samsung_SSD_870_S5Y2NJ0R123456)"
+    assert_equal "rank of an NVMe EUI"         "50" "$(byid_rank nvme-eui.002538b111b2c3d4)"
+    assert_equal "rank of an NVMe UUID"        "50" "$(byid_rank nvme-uuid.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee)"
+    assert_equal "rank of a composed NVMe id"  "50" "$(byid_rank nvme-nvme.144d-53354758-53616d73756e67-00000001)"
+    assert_equal "rank of a WWN"               "50" "$(byid_rank wwn-0x5002538f12345678)"
+    assert_equal "rank of a device mapper name" "90" "$(byid_rank dm-name-vg0-root)"
+}
+
+# Every by-id link of a device addresses it, not only the displayed one.
+# The map is filled by hand, because the fixture has no /dev/disk/by-id.
+test_byid_addressing() {
+    recollect
+    BYID_KERNEL=(
+        ["wwn-0x5002538f12345678-part1"]="sdb1"
+        ["wwn-0x5002538f12345678"]="sdb"
+        ["nvme-eui.002538b111b2c3d4-part1"]="nvme0n1p1"
+    )
+    assert_equal "a by-id name addresses its backing device" "0" \
+        "$(resolve_backing_indices wwn-0x5002538f12345678-part1)"
+    assert_equal "a by-id path addresses its backing device" "0" \
+        "$(resolve_backing_indices /dev/disk/by-id/wwn-0x5002538f12345678-part1)"
+    assert_equal "the by-id name of the whole disk does not match" "" \
+        "$(resolve_backing_indices wwn-0x5002538f12345678)"
+    assert_equal "an unknown by-id name does not match" "" \
+        "$(resolve_backing_indices wwn-0x0000000000000000)"
+    assert_equal "a by-id name addresses its cache device" "0" \
+        "$(resolve_cache_device_index nvme-eui.002538b111b2c3d4-part1)"
+    assert_equal "a backing by-id name is no cache device" "" \
+        "$(resolve_cache_device_index wwn-0x5002538f12345678-part1)"
+    BYID_KERNEL=()
+}
+
 # Reading a multiple-choice attribute must yield the selected word, and the
 # collected state must contain what the fixture declares.
 test_collection() {
@@ -1026,7 +1064,9 @@ main() {
     # The white box tests replace this shell's globals, so they run last.
     load_script
     test_size_normalization
+    test_byid_rank
     test_collection
+    test_byid_addressing
     test_cache_set_dirty
     test_set_cache_mode_write
     test_attach_detach_write
