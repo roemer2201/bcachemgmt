@@ -109,6 +109,11 @@ Do not wipe a cache device based on this value alone.
 bcachemgmt status --json | jq -r '.backing_devices[] | "\(.bcache_device) \(.cache_mode)"'
 ```
 
+`dirty_bytes` and `block_size` are numbers in bytes, `writeback_rate` is a
+number in bytes per second. The other sizes (`dirty_data`, `bucket_size`,
+`sequential_cutoff`, `bypassed`) are strings in the format of the kernel,
+for example `"512.0k"`.
+
 ## set-cache-mode
 
 The cache mode is a property of each backing device, not of the cache set.

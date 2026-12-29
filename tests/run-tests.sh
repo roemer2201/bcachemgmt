@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.1.0  (2026-12-29)
+# Version: 2.1.1  (2026-12-29)
 
 set -uo pipefail
 
@@ -231,6 +231,17 @@ test_reporting() {
     assert_status "status --json for the dirty sum exits 0" 0 "${BCACHEMGMT}" status "${COMMON[@]}" --json
     assert_output_contains "json carries the dirty sum" '"dirty_data": "1.2G"'
     assert_output_contains "json carries the dirty bytes" '"dirty_bytes": 1288699904'
+
+    # The kernel prints these with a unit ("0.5k", "4.0k"); the JSON output
+    # has to carry them as numbers, not as null. The neighbouring field tells
+    # the cache set and the cache device apart.
+    assert_output_contains "json carries the cache set block size in bytes" \
+        '"dirty_bytes": 1288699904, "block_size": 512'
+    assert_output_contains "json carries the cache device block size in bytes" \
+        '"bucket_size": "512.0k", "block_size": 512'
+    assert_output_contains "json carries the writeback rate in bytes" '"writeback_rate": 4096'
+    # bcache1 has no writeback_rate in the fixture: still null, not zero.
+    assert_output_contains "json keeps a missing writeback rate null" '"writeback_rate": null'
 }
 
 # Nothing may be written while the tool is pointed at a captured tree, and a
@@ -542,6 +553,14 @@ test_size_normalization() {
     # at 922k, which it prints as "922.0k".
     assert_equal "min bytes of 0.9M"        "1024000"    "$(hprint_to_min_bytes 0.9M)"
     assert_equal "min bytes of 0.9G"        "1048576000" "$(hprint_to_min_bytes 0.9G)"
+
+    # The same values as JSON members.
+    assert_equal "json bytes of 0.5k"       '"x": 512'  "$(json_kv_bytes x 0.5k)"
+    assert_equal "json bytes of 4.0k"       '"x": 4096' "$(json_kv_bytes x 4.0k)"
+    assert_equal "json bytes of 0.0k"       '"x": 0'    "$(json_kv_bytes x 0.0k)"
+    assert_equal "json bytes of plain 512"  '"x": 512'  "$(json_kv_bytes x 512)"
+    assert_equal "json bytes of nothing"    '"x": null' "$(json_kv_bytes x '')"
+
     local s
     for s in 0.0k 0.9k 1.2G 9.9M 999.9k 512.0k 3.7T 0.9M 0.9G 0.9T 0.9P; do
         assert_equal "round trip of ${s}" "${s}" "$(bytes_to_hprint "$(hprint_to_min_bytes "${s}")")"

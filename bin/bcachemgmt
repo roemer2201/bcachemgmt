@@ -45,7 +45,7 @@
 #   bcache-tools are required for "attach -B" only. "wipefs" is also needed
 #   when "attach -B" is used with --force.
 #
-# Version: 2.1.0  (2026-12-29)
+# Version: 2.1.1  (2026-12-29)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -62,7 +62,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.1.1"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -381,6 +381,18 @@ json_kv_num() {
     else
         printf '"%s": null' "$(json_escape "${key}")"
     fi
+}
+
+# Emit a size that the kernel prints with a unit ("0.5k", "4.0k") as a JSON
+# number in bytes.
+#
+# CHANGE 2.1.1: block_size and writeback_rate went through json_kv_num(),
+# which only accepts plain integers. The kernel prints both with
+# sysfs_hprint() (drivers/md/bcache/sysfs.c), so they were null on every
+# real system. For a truncated value this is the smallest matching size, see
+# hprint_to_min_bytes().
+json_kv_bytes() {
+    json_kv_num "${1}" "$(hprint_to_min_bytes "${2}")"
 }
 
 # Emit a JSON array of strings from a comma separated list. An empty list
@@ -1589,7 +1601,7 @@ render_status_json() {
             printf '%s, ' "$(json_kv_num available_percent "${CSET[${idx}|available_percent]}")"
             printf '%s, ' "$(json_kv dirty_data "${CSET[${idx}|dirty_data]}")"
             printf '%s, ' "$(json_kv_num dirty_bytes "${CSET[${idx}|dirty_bytes]}")"
-            printf '%s, ' "$(json_kv_num block_size "${CSET[${idx}|block_size]}")"
+            printf '%s, ' "$(json_kv_bytes block_size "${CSET[${idx}|block_size]}")"
             printf '%s, ' "$(json_kv bucket_size "${CSET[${idx}|bucket_size]}")"
             printf '%s, ' "$(json_kv error_action "${CSET[${idx}|error_action]}")"
             printf '%s, ' "$(json_kv_num io_error_limit "${CSET[${idx}|io_error_limit]}")"
@@ -1615,7 +1627,7 @@ render_status_json() {
             printf '%s, ' "$(json_kv by_id "${CDEV[${idx}|byid]}")"
             printf '%s, ' "$(json_kv cache_set "${CDEV[${idx}|cache_set]}")"
             printf '%s, ' "$(json_kv bucket_size "${CDEV[${idx}|bucket_size]}")"
-            printf '%s, ' "$(json_kv_num block_size "${CDEV[${idx}|block_size]}")"
+            printf '%s, ' "$(json_kv_bytes block_size "${CDEV[${idx}|block_size]}")"
             printf '%s, ' "$(json_kv_num nbuckets "${CDEV[${idx}|nbuckets]}")"
             printf '%s, ' "$(json_kv_num io_errors "${CDEV[${idx}|io_errors]}")"
             printf '%s, ' "$(json_kv_num discard "${CDEV[${idx}|discard]}")"
@@ -1648,7 +1660,7 @@ render_status_json() {
             printf '%s, ' "$(json_kv dirty_data "${BDEV[${idx}|dirty_data]}")"
             printf '%s, ' "$(json_kv_num writeback_percent "${BDEV[${idx}|writeback_percent]}")"
             printf '%s, ' "$(json_kv_num writeback_running "${BDEV[${idx}|writeback_running]}")"
-            printf '%s, ' "$(json_kv_num writeback_rate "${BDEV[${idx}|writeback_rate]}")"
+            printf '%s, ' "$(json_kv_bytes writeback_rate "${BDEV[${idx}|writeback_rate]}")"
             printf '%s, ' "$(json_kv sequential_cutoff "${BDEV[${idx}|sequential_cutoff]}")"
             printf '%s, ' "$(json_kv_num hit_ratio_total "${BDEV[${idx}|hit_ratio_total]}")"
             printf '%s, ' "$(json_kv_num hit_ratio_5m "${BDEV[${idx}|hit_ratio_5m]}")"
