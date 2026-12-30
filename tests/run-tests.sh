@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.1.4  (2026-12-30)
+# Version: 2.1.5  (2026-12-30)
 
 set -uo pipefail
 
@@ -772,6 +772,35 @@ test_fresh_target_identity() {
     rm -rf -- "${fake}"
 }
 
+# A disk that shares its space with a registered bcache device has to be
+# recognized without holder links, which the kernel does not create for an
+# idle device. The fixture has none either.
+test_registered_overlap() {
+    local nvme="${SYSFS_ROOT}/block/nvme0n1"
+    local disk="${SYSFS_ROOT}/block/sdz"
+
+    : >"${nvme}/nvme0n1p1/partition"
+    assert_equal "a registered partition is found from the whole disk" "nvme0n1p1" \
+        "$(registered_overlap_of "${nvme}")"
+    assert_equal "a registered partition does not overlap with itself" "" \
+        "$(registered_overlap_of "${nvme}/nvme0n1p1")"
+    mkdir -p "${nvme}/nvme0n1p2"
+    : >"${nvme}/nvme0n1p2/partition"
+    assert_equal "a neighbouring partition is free to use" "" \
+        "$(registered_overlap_of "${nvme}/nvme0n1p2")"
+
+    mkdir -p "${disk}/sdz1"
+    : >"${disk}/sdz1/partition"
+    assert_equal "a disk with a plain partition does not overlap" "" \
+        "$(registered_overlap_of "${disk}")"
+    mkdir -p "${disk}/bcache"
+    assert_equal "a registered whole disk is found from its partition" "sdz" \
+        "$(registered_overlap_of "${disk}/sdz1")"
+
+    rm -rf -- "${SYSFS_ROOT:?}/block/sdz" "${SYSFS_ROOT:?}/block/nvme0n1/nvme0n1p2"
+    rm -f -- "${SYSFS_ROOT:?}/block/nvme0n1/nvme0n1p1/partition"
+}
+
 # Reading a multiple-choice attribute must yield the selected word, and the
 # collected state must contain what the fixture declares.
 test_collection() {
@@ -1159,6 +1188,24 @@ test_device_guards() {
         report 0 "the refusal names the holding layer" "got: ${out}"
     fi
 
+    # The same goes for a disk with an idle bcache device on a partition,
+    # which has no holder. The sysfs tree is a copy with such a partition.
+    out="$(
+        FORCE=1
+        LIVE_SYSTEM=0
+        SYSFS_ROOT="${WORKDIR}/idle-sysfs"
+        mkdir -p "${SYSFS_ROOT}/block/${loop##*/}/${loop##*/}p1/bcache"
+        : >"${SYSFS_ROOT}/block/${loop##*/}/${loop##*/}p1/partition"
+        guard_fresh_device "${loop}" "backing device" 2>&1
+    )"
+    rc="$?"
+    assert_equal "a disk with an idle bcache partition is refused even with --force" "1" "${rc}"
+    if [[ "${out}" == *"${loop##*/}p1, which is registered with bcache"* ]]; then
+        report 1 "the refusal names the bcache partition" ""
+    else
+        report 0 "the refusal names the bcache partition" "got: ${out}"
+    fi
+
     # A device carrying a filesystem must be refused by name.
     if command -v mkfs.ext4 >/dev/null 2>&1; then
         mkfs.ext4 -q "${loop}" >/dev/null 2>&1
@@ -1238,6 +1285,7 @@ main() {
     test_byid_addressing
     test_target_lists
     test_fresh_target_identity
+    test_registered_overlap
     test_cache_set_dirty
     test_set_cache_mode_write
     test_attach_detach_write

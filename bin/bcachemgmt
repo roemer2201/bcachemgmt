@@ -46,7 +46,7 @@
 #   resolving block-device numbers. "wipefs" is also needed when
 #   "attach -B" is used with --force.
 #
-# Version: 2.1.4  (2026-12-30)
+# Version: 2.1.5  (2026-12-30)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -63,7 +63,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.1.4"
+SCRIPT_VERSION="2.1.5"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -176,9 +176,9 @@ Options for the changing commands:
                     table or a foreign signature on the fresh disk, which
                     wipefs then clears before formatting; for "detach
                     --stop" a mounted or otherwise used bcache device. A
-                    fresh disk that is mounted or held by another layer
-                    (LVM, dm-crypt, MD), directly or through a partition,
-                    is never accepted.
+                    fresh disk that is mounted, held by another layer (LVM,
+                    dm-crypt, MD) or registered with bcache, directly or
+                    through a partition, is never accepted.
                     Env: BCACHEMGMT_FORCE          Default: 0
   -c, --cache-set SET
                     The cache set to work on. "set-cache-mode" changes every
@@ -2128,6 +2128,31 @@ guard_force_wipe_signatures() {
     return 0
 }
 
+# Print the name of a bcache device that overlaps with a disk: one of its
+# partitions, or for a partition the whole disk. Prints nothing when there
+# is none.
+#
+# The holder links are not enough to find these. The kernel only creates them
+# for a running backing device and for a cache device with something attached
+# (bd_link_disk_holder() in drivers/md/bcache/super.c). An idle cache device,
+# or a backing device still waiting for its cache, has no holder, although
+# bcache keeps it open exclusively.
+registered_overlap_of() {
+    local sysfs="${1}"
+    local part
+
+    while IFS= read -r part; do
+        if [ -d "${sysfs}/${part}/bcache" ]; then
+            printf '%s' "${part}"
+            return 0
+        fi
+    done < <(partitions_of "${sysfs}")
+    if [ -f "${sysfs}/partition" ] && [ -d "${sysfs%/*}/bcache" ]; then
+        sysfs="${sysfs%/*}"
+        printf '%s' "${sysfs##*/}"
+    fi
+}
+
 # Refuse to format a device that is not demonstrably unused.
 #
 # make-bcache overwrites the start of the device without asking, so every
@@ -2139,7 +2164,7 @@ guard_force_wipe_signatures() {
 guard_fresh_device() {
     local dev="${1}"
     local purpose="${2}"
-    local name sysfs signature mounts holders parts
+    local name sysfs signature mounts holders parts overlap
     local -a names=()
 
     if [ ! -e "${dev}" ]; then
@@ -2156,6 +2181,14 @@ guard_fresh_device() {
     fi
     if [ -d "${sysfs}/bcache" ]; then
         die "${dev} is already registered with bcache; a registered backing device is attached by naming it without -B"
+    fi
+
+    # Never overridable, for the same reason as a holder below: wipefs would
+    # erase the partition table or parts of a live bcache device before
+    # make-bcache fails to open the disk.
+    overlap="$(registered_overlap_of "${sysfs}")"
+    if [ -n "${overlap}" ]; then
+        die "refusing to use ${dev} as a ${purpose}: it overlaps with ${overlap}, which is registered with bcache (even if it is idle right now); release ${overlap} from bcache first"
     fi
 
     # Partitions and holders both mean the device is the base of a stack.
