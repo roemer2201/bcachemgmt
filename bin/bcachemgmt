@@ -42,10 +42,11 @@
 # Requirements:
 #   bash 4.2 or newer, a kernel with bcache support. "lsblk" is optional for
 #   reporting. "blkid" (or "lsblk" as fallback) and "make-bcache" from
-#   bcache-tools are required for "attach -B" only. "wipefs" is also needed
-#   when "attach -B" is used with --force.
+#   bcache-tools are required for "attach -B" only, along with "stat" for
+#   resolving block-device numbers. "wipefs" is also needed when
+#   "attach -B" is used with --force.
 #
-# Version: 2.1.3  (2026-12-30)
+# Version: 2.1.4  (2026-12-30)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -62,7 +63,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.1.3"
+SCRIPT_VERSION="2.1.4"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -214,6 +215,8 @@ Options for "attach":
   -B, --backing DEV Format the fresh disk DEV as a backing device and attach
                     it. May be repeated. DEV must exist, must not be mounted
                     and must carry no partitions, holders or signature.
+                    Aliases are counted once. A whole disk and its own
+                    partition cannot be formatted together, even with --force.
                     Env: BCACHEMGMT_BACKING        Default: (none)
                     (comma separated when given as a variable)
       --wipe        Allow -B to overwrite an existing bcache superblock.
@@ -2014,14 +2017,33 @@ block_device_gone() {
 # Fresh disks for "attach -B": checks and registration
 # ==========================================================================
 
-# Resolve a device path to its kernel name, following symlinks so
-# /dev/mapper/vg-lv and /dev/disk/by-id/... both end up as the name the
-# kernel uses in sysfs.
+# Resolve a device path to its kernel name, including /dev/mapper and
+# /dev/disk/by-id symlinks.
+#
+# CHANGE 2.1.4: a block node can have any basename, or be bind-mounted under
+# a different name. The basename is not proof of device identity. Use the
+# major/minor of the actual node (stat follows symlinks) and the kernel's
+# /sys/dev/block/<major>:<minor> mapping for both safety checks and dedup.
+# A captured sysfs tree uses synthetic paths and cannot consult live device
+# numbers; only that read-only testing mode retains name-based resolution.
 kernel_name_of_path() {
     local dev="${1}"
-    local target
+    local target devno major minor
 
-    target="$(readlink -f -- "${dev}" 2>/dev/null || printf '%s' "${dev}")"
+    if [ "${LIVE_SYSTEM}" -eq 1 ]; then
+        devno="$(stat -Lc '%t:%T' -- "${dev}")" || die "cannot determine the device number of ${dev}"
+        if ! [[ "${devno}" =~ ^([[:xdigit:]]+):([[:xdigit:]]+)$ ]]; then
+            die "invalid device number for ${dev}: ${devno}"
+        fi
+        major=$((16#${BASH_REMATCH[1]}))
+        minor=$((16#${BASH_REMATCH[2]}))
+        if ! target="$(readlink -f -- "${SYSFS_ROOT}/dev/block/${major}:${minor}")" \
+        || [ ! -d "${target}" ]; then
+            die "no sysfs entry for ${dev} (device number ${major}:${minor})"
+        fi
+    else
+        target="$(readlink -f -- "${dev}" 2>/dev/null || printf '%s' "${dev}")"
+    fi
     printf '%s' "${target##*/}"
 }
 
@@ -2341,21 +2363,35 @@ add_new_backing() {
 # superblock on the second pass and exit ("Already a bcache device"), so the
 # disk stays behind formatted but neither registered nor attached. With
 # --wipe it would format the disk twice. Must run after guard_fresh_device():
-# only for an existing block device is the kernel name proof that two paths
-# mean the same disk.
+# only a verified block-device identity is proof that two paths mean the
+# same disk. Distinct partitions are independent targets, but a whole disk
+# and one of its own partitions overlap and must never be formatted together.
 dedupe_new_backing() {
-    local dev name
+    local dev name sysfs part
     local -a kept=()
     local -A seen=()
 
     for dev in "${NEW_BACKING[@]}"; do
-        name="$(kernel_name_of_path "${dev}")"
+        name="$(kernel_name_of_path "${dev}")" || return 1
         if [ -n "${seen[${name}]:-}" ]; then
             msg "${dev} is the same disk as ${seen[${name}]}, using it once"
             continue
         fi
         seen["${name}"]="${dev}"
         kept+=("${dev}")
+    done
+
+    # --force may allow a partition table on a disk, but cannot make the
+    # disk and one of its partitions safe to format in the same operation.
+    # Check the complete list before confirmation, wipefs or make-bcache.
+    for name in "${!seen[@]}"; do
+        sysfs="$(sysfs_dir_for_device "${name}")"
+        [ -n "${sysfs}" ] || die "no sysfs entry for ${seen[${name}]} while checking fresh disks"
+        while IFS= read -r part; do
+            if [ -n "${seen[${part}]:-}" ]; then
+                die "refusing to format both ${seen[${name}]} and its partition ${seen[${part}]}; select either the disk or its partitions"
+            fi
+        done < <(partitions_of "${sysfs}")
     done
     NEW_BACKING=("${kept[@]}")
 }
