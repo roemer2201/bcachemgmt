@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.1.2  (2026-12-29)
+# Version: 2.1.3  (2026-12-30)
 
 set -uo pipefail
 
@@ -659,6 +659,56 @@ test_byid_addressing() {
     recollect
 }
 
+# Naming a device twice must not run a command on it twice, and a name that
+# does not resolve must stop the command before the first change.
+test_duplicate_devices() {
+    assert_status "detach of a device named three times exits 0" 0 \
+        "${BCACHEMGMT}" detach "${COMMON[@]}" --dry-run --stop bcache0 sdb1 /dev/sdb1
+    assert_equal "it is detached once" "1" "$(grep -c 'would have detached' <<<"${LAST_OUTPUT}")"
+    assert_equal "it is stopped once"  "1" "$(grep -c 'would have stopped' <<<"${LAST_OUTPUT}")"
+
+    assert_status "set-cache-mode of a device named twice exits 0" 0 \
+        "${BCACHEMGMT}" set-cache-mode "${COMMON[@]}" --dry-run --cache-mode none bcache0 sdb1
+    assert_output_contains "it is counted once" "1 device(s) would be changed"
+    assert_status "a device next to 'all' exits 0" 0 \
+        "${BCACHEMGMT}" set-cache-mode "${COMMON[@]}" --dry-run --cache-mode none bcache1 all
+    assert_output_contains "both devices are counted once" "2 device(s) would be changed"
+
+    assert_status "attach of a device named twice exits 0" 0 \
+        "${BCACHEMGMT}" attach "${COMMON[@]}" --dry-run --cache-mode writeback bcache1 sdc1
+    assert_equal "it is attached once" "1" "$(grep -c 'would have attached' <<<"${LAST_OUTPUT}")"
+    assert_equal "its mode is set once" "1" "$(grep -c 'would have set cache_mode' <<<"${LAST_OUTPUT}")"
+
+    assert_status "detach with an unknown last name exits 1" 1 \
+        "${BCACHEMGMT}" detach "${COMMON[@]}" --dry-run bcache0 nonsense
+    assert_output_contains "the unknown name is reported" "matches 'nonsense'"
+    assert_output_lacks "nothing is detached before that" "would have detached"
+    assert_status "set-cache-mode with an unknown last name exits 1" 1 \
+        "${BCACHEMGMT}" set-cache-mode "${COMMON[@]}" --dry-run --cache-mode none bcache0 nonsense
+    assert_output_lacks "no mode is changed before that" "would have set"
+}
+
+# The resolved list keeps the order of the arguments, and a fresh disk that
+# is given twice for "attach -B" is formatted once.
+test_target_lists() {
+    recollect
+    DEVICE_FILTER=(bcache1 sdb1 all sdc1)
+    resolve_targets
+    assert_equal "targets are unique and keep their order" "1 0" "${TARGETS[*]}"
+    DEVICE_FILTER=()
+    TARGETS=()
+
+    ln -s /dev/sdz1 "${WORKDIR}/by-id-sdz1"
+    NEW_BACKING=(/dev/sdz1 /dev/sdy "${WORKDIR}/by-id-sdz1" /dev/sdy)
+    dedupe_new_backing >/dev/null
+    assert_equal "fresh disks are unique and keep their order" "/dev/sdz1 /dev/sdy" "${NEW_BACKING[*]}"
+    NEW_BACKING=(/dev/sdy)
+    LAST_OUTPUT="$(dedupe_new_backing)"
+    assert_equal "a single fresh disk is not commented on" "" "${LAST_OUTPUT}"
+    NEW_BACKING=()
+    rm -f -- "${WORKDIR}/by-id-sdz1"
+}
+
 # Reading a multiple-choice attribute must yield the selected word, and the
 # collected state must contain what the fixture declares.
 test_collection() {
@@ -1114,6 +1164,7 @@ main() {
     test_set_cache_mode_cache_set
     test_attach
     test_detach
+    test_duplicate_devices
 
     # The white box tests replace this shell's globals, so they run last.
     load_script
@@ -1122,6 +1173,7 @@ main() {
     test_byid_map
     test_collection
     test_byid_addressing
+    test_target_lists
     test_cache_set_dirty
     test_set_cache_mode_write
     test_attach_detach_write

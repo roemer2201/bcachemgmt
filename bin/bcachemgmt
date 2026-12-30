@@ -45,7 +45,7 @@
 #   bcache-tools are required for "attach -B" only. "wipefs" is also needed
 #   when "attach -B" is used with --force.
 #
-# Version: 2.1.2  (2026-12-29)
+# Version: 2.1.3  (2026-12-30)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -62,7 +62,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.1.2"
+SCRIPT_VERSION="2.1.3"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -1247,6 +1247,53 @@ resolve_one_backing() {
     printf '%s' "${found[0]}"
 }
 
+# The backing devices the current command works on, as indices into
+# BDEV_ORDER, each one once. A global rather than a return value, because
+# "attach -B" appends the devices it creates to it.
+declare -ga TARGETS=()
+
+# Add a backing device to TARGETS unless it is already in there.
+#
+# CHANGE 2.1.3: a device can be named in several ways (bcache0, sdb1, any
+# by-id link), and naming it twice used to run the command on it twice. The
+# second pass worked on the state collected before the first one, so "detach
+# --stop" could fail on a device that was already gone, after doing its job.
+add_target() {
+    local idx="${1}"
+    local known
+
+    # Bash before 4.4 treats an empty array as unset under "set -u".
+    if [ "${#TARGETS[@]}" -gt 0 ]; then
+        for known in "${TARGETS[@]}"; do
+            if [ "${known}" = "${idx}" ]; then
+                vmsg "${BDEV[${idx}|dev_path]} is named more than once, using it once"
+                return 0
+            fi
+        done
+    fi
+    TARGETS+=("${idx}")
+}
+
+# Resolve the device arguments of a command into TARGETS. "all" stands for
+# every registered backing device. Everything is resolved before the first
+# write, so a mistake in the last argument cannot leave the command half done.
+resolve_targets() {
+    local key idx
+
+    TARGETS=()
+    for key in "${DEVICE_FILTER[@]}"; do
+        if [ "${key}" = "all" ]; then
+            [ "${#BDEV_ORDER[@]}" -gt 0 ] || die "no bcache backing device is registered"
+            for idx in "${BDEV_ORDER[@]}"; do
+                add_target "${idx}"
+            done
+            continue
+        fi
+        idx="$(resolve_one_backing "${key}")"
+        add_target "${idx}"
+    done
+}
+
 # Print the index of a cache device matching a key, or nothing.
 resolve_cache_device_index() {
     local key="${1}"
@@ -1873,8 +1920,7 @@ set_cache_mode_one() {
 
 # Entry point for the set-cache-mode command.
 cmd_set_cache_mode() {
-    local key idx uuid
-    local -a targets=()
+    local idx uuid
 
     if [ -z "${CACHE_MODE_ARG}" ]; then
         die_usage "set-cache-mode needs --cache-mode MODE (writethrough, writeback, writearound or none)"
@@ -1899,27 +1945,17 @@ cmd_set_cache_mode() {
     # only right one.
     if [ -n "${CACHE_SET_TARGET}" ]; then
         uuid="$(resolve_cache_set_uuid "${CACHE_SET_TARGET}")"
-        mapfile -t targets < <(backing_indices_of_set "${uuid}")
-        if [ "${#targets[@]}" -eq 0 ]; then
+        mapfile -t TARGETS < <(backing_indices_of_set "${uuid}")
+        if [ "${#TARGETS[@]}" -eq 0 ]; then
             die "cache set ${uuid} has no backing device attached; there is nothing to change"
         fi
-        msg "Cache set ${uuid}: ${#targets[@]} attached backing device(s)"
-        for idx in "${targets[@]}"; do
-            set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
-        done
+        msg "Cache set ${uuid}: ${#TARGETS[@]} attached backing device(s)"
     else
-        for key in "${DEVICE_FILTER[@]}"; do
-            if [ "${key}" = "all" ]; then
-                [ "${#BDEV_ORDER[@]}" -gt 0 ] || die "no bcache backing device is registered"
-                for idx in "${BDEV_ORDER[@]}"; do
-                    set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
-                done
-                continue
-            fi
-            idx="$(resolve_one_backing "${key}")"
-            set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
-        done
+        resolve_targets
     fi
+    for idx in "${TARGETS[@]}"; do
+        set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
+    done
 
     msg ""
     if [ "${DRY_RUN}" = "1" ]; then
@@ -2190,11 +2226,6 @@ register_device() {
 # Command: attach
 # ==========================================================================
 
-# The indices of the backing devices "attach" works on. A global rather than
-# a local of cmd_attach(), because the formatting step appends the devices it
-# creates to it.
-declare -ga ATTACH_TARGETS=()
-
 # Print the block size of a cache set in bytes, or nothing when unknown.
 #
 # A backing device whose block size is smaller than the one of the cache set
@@ -2302,7 +2333,31 @@ add_new_backing() {
         die "${dev} did not show up as a bcache backing device within 10s; check 'dmesg' for the reason"
     fi
     collect_backing_device "${sysfs}/bcache"
-    ATTACH_TARGETS+=("$(( ${#BDEV_ORDER[@]} - 1 ))")
+    add_target "$(( ${#BDEV_ORDER[@]} - 1 ))"
+}
+
+# Keep every fresh disk only once, however it was named (/dev/sdd, a by-id
+# link). make-bcache would otherwise format the disk, find its own new
+# superblock on the second pass and exit ("Already a bcache device"), so the
+# disk stays behind formatted but neither registered nor attached. With
+# --wipe it would format the disk twice. Must run after guard_fresh_device():
+# only for an existing block device is the kernel name proof that two paths
+# mean the same disk.
+dedupe_new_backing() {
+    local dev name
+    local -a kept=()
+    local -A seen=()
+
+    for dev in "${NEW_BACKING[@]}"; do
+        name="$(kernel_name_of_path "${dev}")"
+        if [ -n "${seen[${name}]:-}" ]; then
+            msg "${dev} is the same disk as ${seen[${name}]}, using it once"
+            continue
+        fi
+        seen["${name}"]="${dev}"
+        kept+=("${dev}")
+    done
+    NEW_BACKING=("${kept[@]}")
 }
 
 # Attach one backing device to a cache set. Attaching is additive and
@@ -2358,14 +2413,14 @@ cmd_attach() {
     #
     # The loop is guarded because bash before 4.4 treats an empty array as
     # unset under "set -u", and "attach -B" alone has no device argument.
-    ATTACH_TARGETS=()
+    TARGETS=()
     if [ "${#DEVICE_FILTER[@]}" -gt 0 ]; then
         for key in "${DEVICE_FILTER[@]}"; do
             idx="$(resolve_one_backing "${key}")"
             if [ -n "${BDEV[${idx}|cache_set]}" ] && [ "${BDEV[${idx}|cache_set]}" != "${uuid}" ]; then
                 die "${BDEV[${idx}|bcache_dev]:-${BDEV[${idx}|kernel_name]}} is attached to cache set ${BDEV[${idx}|cache_set]}; run '${SCRIPT_NAME} detach ${key}' first"
             fi
-            ATTACH_TARGETS+=("${idx}")
+            add_target "${idx}"
         done
     fi
 
@@ -2387,6 +2442,7 @@ cmd_attach() {
         for dev in "${NEW_BACKING[@]}"; do
             guard_fresh_device "${dev}" "backing device"
         done
+        dedupe_new_backing
 
         msg "Cache set ${uuid}: ${#NEW_BACKING[@]} fresh disk(s) will be formatted as backing device(s) and attached"
         if ! confirm "This erases all data on ${NEW_BACKING[*]}. Continue?"; then
@@ -2399,8 +2455,8 @@ cmd_attach() {
         done
     fi
 
-    if [ "${#ATTACH_TARGETS[@]}" -gt 0 ]; then
-        for idx in "${ATTACH_TARGETS[@]}"; do
+    if [ "${#TARGETS[@]}" -gt 0 ]; then
+        for idx in "${TARGETS[@]}"; do
             attach_one "${idx}" "${uuid}"
             if [ -n "${CACHE_MODE_ARG}" ]; then
                 set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
@@ -2508,22 +2564,15 @@ detach_one() {
 
 # Entry point for the detach command.
 cmd_detach() {
-    local key idx
+    local idx
 
     if [ "${#DEVICE_FILTER[@]}" -eq 0 ]; then
         die_usage "detach needs at least one device"
     fi
     require_writable_sysfs
 
-    for key in "${DEVICE_FILTER[@]}"; do
-        if [ "${key}" = "all" ]; then
-            [ "${#BDEV_ORDER[@]}" -gt 0 ] || die "no bcache backing device is registered"
-            for idx in "${BDEV_ORDER[@]}"; do
-                detach_one "${idx}"
-            done
-            continue
-        fi
-        idx="$(resolve_one_backing "${key}")"
+    resolve_targets
+    for idx in "${TARGETS[@]}"; do
         detach_one "${idx}"
     done
     return 0

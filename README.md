@@ -72,6 +72,10 @@ namespace ID when the matching legacy and namespace-qualified links coexist.
 Use the full `/dev/disk/by-id/...` path if a bare by-id name is ambiguous
 with a backing device label. All existing by-id aliases remain accepted.
 
+`set-cache-mode`, `attach` and `detach` resolve all names before they change
+anything, so an unknown name stops the command with nothing done. A device
+that is named more than once is handled once.
+
 ## status
 
 Prints one line per backing device, followed by a summary per cache set, the
