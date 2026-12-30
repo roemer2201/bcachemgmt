@@ -24,7 +24,8 @@ described in [NEW-FEATURES.md](NEW-FEATURES.md).
 * a kernel with bcache support
 * `lsblk` - optional for `status` (detects unregistered superblocks and shows
   what sits on top of a bcache device)
-* `blkid` and `make-bcache` (bcache-tools) - required for `attach -B` only
+* `blkid`, `make-bcache` (bcache-tools) and `stat` (coreutils) -
+  required for `attach -B` only
 * `wipefs` (util-linux) - additionally required for `attach -B --force`
 
 Reading needs no privileges; a few sysfs attributes may be unreadable for an
@@ -71,6 +72,10 @@ across a reboot. For NVMe, the displayed model/serial name includes the
 namespace ID when the matching legacy and namespace-qualified links coexist.
 Use the full `/dev/disk/by-id/...` path if a bare by-id name is ambiguous
 with a backing device label. All existing by-id aliases remain accepted.
+
+`set-cache-mode`, `attach` and `detach` resolve all names before they change
+anything, so an unknown name stops the command with nothing done. A device
+that is named more than once is handled once.
 
 ## status
 
@@ -164,7 +169,13 @@ A fresh disk given with `-B` goes through these steps:
    on a partition, is always refused: `make-bcache` could not open such a
    disk exclusively anyway, and wiping it first would destroy the label of a
    live layer. `--wipe` allows overwriting an old bcache
-   superblock.
+   superblock. The actual block-device number is used to recognize aliases,
+   even when independently named device nodes refer to the same disk.
+   A whole disk and any of its own partitions cannot both be selected for
+   formatting, even with `--force`. The same goes for a disk with a partition
+   that is registered with bcache, even if that partition is idle (a cache
+   device without backing devices, or a backing device waiting for its
+   cache), and for a partition of a disk that is registered as a whole.
 2. One confirmation for all disks (`--yes` in scripts).
 3. `make-bcache -B` formats them. The block size passed on is the larger of
    the cache set block size and the logical block sizes of all fresh disks.

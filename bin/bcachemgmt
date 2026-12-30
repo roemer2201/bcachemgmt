@@ -42,10 +42,11 @@
 # Requirements:
 #   bash 4.2 or newer, a kernel with bcache support. "lsblk" is optional for
 #   reporting. "blkid" (or "lsblk" as fallback) and "make-bcache" from
-#   bcache-tools are required for "attach -B" only. "wipefs" is also needed
-#   when "attach -B" is used with --force.
+#   bcache-tools are required for "attach -B" only, along with "stat" for
+#   resolving block-device numbers. "wipefs" is also needed when
+#   "attach -B" is used with --force.
 #
-# Version: 2.1.2  (2026-12-29)
+# Version: 2.1.5  (2026-12-30)
 
 # Robustness baseline. Sysfs reads that are allowed to fail are handled
 # explicitly inside sysfs_read().
@@ -62,7 +63,7 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_NAME="$(basename -- "${0}")"
-SCRIPT_VERSION="2.1.2"
+SCRIPT_VERSION="2.1.5"
 
 # --- Settings -------------------------------------------------------------
 # Every setting is seeded from its environment variable, falling back to the
@@ -175,9 +176,9 @@ Options for the changing commands:
                     table or a foreign signature on the fresh disk, which
                     wipefs then clears before formatting; for "detach
                     --stop" a mounted or otherwise used bcache device. A
-                    fresh disk that is mounted or held by another layer
-                    (LVM, dm-crypt, MD), directly or through a partition,
-                    is never accepted.
+                    fresh disk that is mounted, held by another layer (LVM,
+                    dm-crypt, MD) or registered with bcache, directly or
+                    through a partition, is never accepted.
                     Env: BCACHEMGMT_FORCE          Default: 0
   -c, --cache-set SET
                     The cache set to work on. "set-cache-mode" changes every
@@ -214,6 +215,8 @@ Options for "attach":
   -B, --backing DEV Format the fresh disk DEV as a backing device and attach
                     it. May be repeated. DEV must exist, must not be mounted
                     and must carry no partitions, holders or signature.
+                    Aliases are counted once. A whole disk and its own
+                    partition cannot be formatted together, even with --force.
                     Env: BCACHEMGMT_BACKING        Default: (none)
                     (comma separated when given as a variable)
       --wipe        Allow -B to overwrite an existing bcache superblock.
@@ -1247,6 +1250,53 @@ resolve_one_backing() {
     printf '%s' "${found[0]}"
 }
 
+# The backing devices the current command works on, as indices into
+# BDEV_ORDER, each one once. A global rather than a return value, because
+# "attach -B" appends the devices it creates to it.
+declare -ga TARGETS=()
+
+# Add a backing device to TARGETS unless it is already in there.
+#
+# CHANGE 2.1.3: a device can be named in several ways (bcache0, sdb1, any
+# by-id link), and naming it twice used to run the command on it twice. The
+# second pass worked on the state collected before the first one, so "detach
+# --stop" could fail on a device that was already gone, after doing its job.
+add_target() {
+    local idx="${1}"
+    local known
+
+    # Bash before 4.4 treats an empty array as unset under "set -u".
+    if [ "${#TARGETS[@]}" -gt 0 ]; then
+        for known in "${TARGETS[@]}"; do
+            if [ "${known}" = "${idx}" ]; then
+                vmsg "${BDEV[${idx}|dev_path]} is named more than once, using it once"
+                return 0
+            fi
+        done
+    fi
+    TARGETS+=("${idx}")
+}
+
+# Resolve the device arguments of a command into TARGETS. "all" stands for
+# every registered backing device. Everything is resolved before the first
+# write, so a mistake in the last argument cannot leave the command half done.
+resolve_targets() {
+    local key idx
+
+    TARGETS=()
+    for key in "${DEVICE_FILTER[@]}"; do
+        if [ "${key}" = "all" ]; then
+            [ "${#BDEV_ORDER[@]}" -gt 0 ] || die "no bcache backing device is registered"
+            for idx in "${BDEV_ORDER[@]}"; do
+                add_target "${idx}"
+            done
+            continue
+        fi
+        idx="$(resolve_one_backing "${key}")"
+        add_target "${idx}"
+    done
+}
+
 # Print the index of a cache device matching a key, or nothing.
 resolve_cache_device_index() {
     local key="${1}"
@@ -1873,8 +1923,7 @@ set_cache_mode_one() {
 
 # Entry point for the set-cache-mode command.
 cmd_set_cache_mode() {
-    local key idx uuid
-    local -a targets=()
+    local idx uuid
 
     if [ -z "${CACHE_MODE_ARG}" ]; then
         die_usage "set-cache-mode needs --cache-mode MODE (writethrough, writeback, writearound or none)"
@@ -1899,27 +1948,17 @@ cmd_set_cache_mode() {
     # only right one.
     if [ -n "${CACHE_SET_TARGET}" ]; then
         uuid="$(resolve_cache_set_uuid "${CACHE_SET_TARGET}")"
-        mapfile -t targets < <(backing_indices_of_set "${uuid}")
-        if [ "${#targets[@]}" -eq 0 ]; then
+        mapfile -t TARGETS < <(backing_indices_of_set "${uuid}")
+        if [ "${#TARGETS[@]}" -eq 0 ]; then
             die "cache set ${uuid} has no backing device attached; there is nothing to change"
         fi
-        msg "Cache set ${uuid}: ${#targets[@]} attached backing device(s)"
-        for idx in "${targets[@]}"; do
-            set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
-        done
+        msg "Cache set ${uuid}: ${#TARGETS[@]} attached backing device(s)"
     else
-        for key in "${DEVICE_FILTER[@]}"; do
-            if [ "${key}" = "all" ]; then
-                [ "${#BDEV_ORDER[@]}" -gt 0 ] || die "no bcache backing device is registered"
-                for idx in "${BDEV_ORDER[@]}"; do
-                    set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
-                done
-                continue
-            fi
-            idx="$(resolve_one_backing "${key}")"
-            set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
-        done
+        resolve_targets
     fi
+    for idx in "${TARGETS[@]}"; do
+        set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
+    done
 
     msg ""
     if [ "${DRY_RUN}" = "1" ]; then
@@ -1978,14 +2017,33 @@ block_device_gone() {
 # Fresh disks for "attach -B": checks and registration
 # ==========================================================================
 
-# Resolve a device path to its kernel name, following symlinks so
-# /dev/mapper/vg-lv and /dev/disk/by-id/... both end up as the name the
-# kernel uses in sysfs.
+# Resolve a device path to its kernel name, including /dev/mapper and
+# /dev/disk/by-id symlinks.
+#
+# CHANGE 2.1.4: a block node can have any basename, or be bind-mounted under
+# a different name. The basename is not proof of device identity. Use the
+# major/minor of the actual node (stat follows symlinks) and the kernel's
+# /sys/dev/block/<major>:<minor> mapping for both safety checks and dedup.
+# A captured sysfs tree uses synthetic paths and cannot consult live device
+# numbers; only that read-only testing mode retains name-based resolution.
 kernel_name_of_path() {
     local dev="${1}"
-    local target
+    local target devno major minor
 
-    target="$(readlink -f -- "${dev}" 2>/dev/null || printf '%s' "${dev}")"
+    if [ "${LIVE_SYSTEM}" -eq 1 ]; then
+        devno="$(stat -Lc '%t:%T' -- "${dev}")" || die "cannot determine the device number of ${dev}"
+        if ! [[ "${devno}" =~ ^([[:xdigit:]]+):([[:xdigit:]]+)$ ]]; then
+            die "invalid device number for ${dev}: ${devno}"
+        fi
+        major=$((16#${BASH_REMATCH[1]}))
+        minor=$((16#${BASH_REMATCH[2]}))
+        if ! target="$(readlink -f -- "${SYSFS_ROOT}/dev/block/${major}:${minor}")" \
+        || [ ! -d "${target}" ]; then
+            die "no sysfs entry for ${dev} (device number ${major}:${minor})"
+        fi
+    else
+        target="$(readlink -f -- "${dev}" 2>/dev/null || printf '%s' "${dev}")"
+    fi
     printf '%s' "${target##*/}"
 }
 
@@ -2070,6 +2128,31 @@ guard_force_wipe_signatures() {
     return 0
 }
 
+# Print the name of a bcache device that overlaps with a disk: one of its
+# partitions, or for a partition the whole disk. Prints nothing when there
+# is none.
+#
+# The holder links are not enough to find these. The kernel only creates them
+# for a running backing device and for a cache device with something attached
+# (bd_link_disk_holder() in drivers/md/bcache/super.c). An idle cache device,
+# or a backing device still waiting for its cache, has no holder, although
+# bcache keeps it open exclusively.
+registered_overlap_of() {
+    local sysfs="${1}"
+    local part
+
+    while IFS= read -r part; do
+        if [ -d "${sysfs}/${part}/bcache" ]; then
+            printf '%s' "${part}"
+            return 0
+        fi
+    done < <(partitions_of "${sysfs}")
+    if [ -f "${sysfs}/partition" ] && [ -d "${sysfs%/*}/bcache" ]; then
+        sysfs="${sysfs%/*}"
+        printf '%s' "${sysfs##*/}"
+    fi
+}
+
 # Refuse to format a device that is not demonstrably unused.
 #
 # make-bcache overwrites the start of the device without asking, so every
@@ -2081,7 +2164,7 @@ guard_force_wipe_signatures() {
 guard_fresh_device() {
     local dev="${1}"
     local purpose="${2}"
-    local name sysfs signature mounts holders parts
+    local name sysfs signature mounts holders parts overlap
     local -a names=()
 
     if [ ! -e "${dev}" ]; then
@@ -2098,6 +2181,14 @@ guard_fresh_device() {
     fi
     if [ -d "${sysfs}/bcache" ]; then
         die "${dev} is already registered with bcache; a registered backing device is attached by naming it without -B"
+    fi
+
+    # Never overridable, for the same reason as a holder below: wipefs would
+    # erase the partition table or parts of a live bcache device before
+    # make-bcache fails to open the disk.
+    overlap="$(registered_overlap_of "${sysfs}")"
+    if [ -n "${overlap}" ]; then
+        die "refusing to use ${dev} as a ${purpose}: it overlaps with ${overlap}, which is registered with bcache (even if it is idle right now); release ${overlap} from bcache first"
     fi
 
     # Partitions and holders both mean the device is the base of a stack.
@@ -2189,11 +2280,6 @@ register_device() {
 # ==========================================================================
 # Command: attach
 # ==========================================================================
-
-# The indices of the backing devices "attach" works on. A global rather than
-# a local of cmd_attach(), because the formatting step appends the devices it
-# creates to it.
-declare -ga ATTACH_TARGETS=()
 
 # Print the block size of a cache set in bytes, or nothing when unknown.
 #
@@ -2302,7 +2388,45 @@ add_new_backing() {
         die "${dev} did not show up as a bcache backing device within 10s; check 'dmesg' for the reason"
     fi
     collect_backing_device "${sysfs}/bcache"
-    ATTACH_TARGETS+=("$(( ${#BDEV_ORDER[@]} - 1 ))")
+    add_target "$(( ${#BDEV_ORDER[@]} - 1 ))"
+}
+
+# Keep every fresh disk only once, however it was named (/dev/sdd, a by-id
+# link). make-bcache would otherwise format the disk, find its own new
+# superblock on the second pass and exit ("Already a bcache device"), so the
+# disk stays behind formatted but neither registered nor attached. With
+# --wipe it would format the disk twice. Must run after guard_fresh_device():
+# only a verified block-device identity is proof that two paths mean the
+# same disk. Distinct partitions are independent targets, but a whole disk
+# and one of its own partitions overlap and must never be formatted together.
+dedupe_new_backing() {
+    local dev name sysfs part
+    local -a kept=()
+    local -A seen=()
+
+    for dev in "${NEW_BACKING[@]}"; do
+        name="$(kernel_name_of_path "${dev}")" || return 1
+        if [ -n "${seen[${name}]:-}" ]; then
+            msg "${dev} is the same disk as ${seen[${name}]}, using it once"
+            continue
+        fi
+        seen["${name}"]="${dev}"
+        kept+=("${dev}")
+    done
+
+    # --force may allow a partition table on a disk, but cannot make the
+    # disk and one of its partitions safe to format in the same operation.
+    # Check the complete list before confirmation, wipefs or make-bcache.
+    for name in "${!seen[@]}"; do
+        sysfs="$(sysfs_dir_for_device "${name}")"
+        [ -n "${sysfs}" ] || die "no sysfs entry for ${seen[${name}]} while checking fresh disks"
+        while IFS= read -r part; do
+            if [ -n "${seen[${part}]:-}" ]; then
+                die "refusing to format both ${seen[${name}]} and its partition ${seen[${part}]}; select either the disk or its partitions"
+            fi
+        done < <(partitions_of "${sysfs}")
+    done
+    NEW_BACKING=("${kept[@]}")
 }
 
 # Attach one backing device to a cache set. Attaching is additive and
@@ -2358,14 +2482,14 @@ cmd_attach() {
     #
     # The loop is guarded because bash before 4.4 treats an empty array as
     # unset under "set -u", and "attach -B" alone has no device argument.
-    ATTACH_TARGETS=()
+    TARGETS=()
     if [ "${#DEVICE_FILTER[@]}" -gt 0 ]; then
         for key in "${DEVICE_FILTER[@]}"; do
             idx="$(resolve_one_backing "${key}")"
             if [ -n "${BDEV[${idx}|cache_set]}" ] && [ "${BDEV[${idx}|cache_set]}" != "${uuid}" ]; then
                 die "${BDEV[${idx}|bcache_dev]:-${BDEV[${idx}|kernel_name]}} is attached to cache set ${BDEV[${idx}|cache_set]}; run '${SCRIPT_NAME} detach ${key}' first"
             fi
-            ATTACH_TARGETS+=("${idx}")
+            add_target "${idx}"
         done
     fi
 
@@ -2387,6 +2511,7 @@ cmd_attach() {
         for dev in "${NEW_BACKING[@]}"; do
             guard_fresh_device "${dev}" "backing device"
         done
+        dedupe_new_backing
 
         msg "Cache set ${uuid}: ${#NEW_BACKING[@]} fresh disk(s) will be formatted as backing device(s) and attached"
         if ! confirm "This erases all data on ${NEW_BACKING[*]}. Continue?"; then
@@ -2399,8 +2524,8 @@ cmd_attach() {
         done
     fi
 
-    if [ "${#ATTACH_TARGETS[@]}" -gt 0 ]; then
-        for idx in "${ATTACH_TARGETS[@]}"; do
+    if [ "${#TARGETS[@]}" -gt 0 ]; then
+        for idx in "${TARGETS[@]}"; do
             attach_one "${idx}" "${uuid}"
             if [ -n "${CACHE_MODE_ARG}" ]; then
                 set_cache_mode_one "${idx}" "${CACHE_MODE_ARG}"
@@ -2508,22 +2633,15 @@ detach_one() {
 
 # Entry point for the detach command.
 cmd_detach() {
-    local key idx
+    local idx
 
     if [ "${#DEVICE_FILTER[@]}" -eq 0 ]; then
         die_usage "detach needs at least one device"
     fi
     require_writable_sysfs
 
-    for key in "${DEVICE_FILTER[@]}"; do
-        if [ "${key}" = "all" ]; then
-            [ "${#BDEV_ORDER[@]}" -gt 0 ] || die "no bcache backing device is registered"
-            for idx in "${BDEV_ORDER[@]}"; do
-                detach_one "${idx}"
-            done
-            continue
-        fi
-        idx="$(resolve_one_backing "${key}")"
+    resolve_targets
+    for idx in "${TARGETS[@]}"; do
         detach_one "${idx}"
     done
     return 0

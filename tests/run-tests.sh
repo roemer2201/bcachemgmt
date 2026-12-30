@@ -25,7 +25,7 @@
 # Usage:
 #   run-tests.sh [-v|--verbose] [-k|--keep]
 #
-# Version: 2.1.2  (2026-12-29)
+# Version: 2.1.5  (2026-12-30)
 
 set -uo pipefail
 
@@ -659,6 +659,148 @@ test_byid_addressing() {
     recollect
 }
 
+# Naming a device twice must not run a command on it twice, and a name that
+# does not resolve must stop the command before the first change.
+test_duplicate_devices() {
+    assert_status "detach of a device named three times exits 0" 0 \
+        "${BCACHEMGMT}" detach "${COMMON[@]}" --dry-run --stop bcache0 sdb1 /dev/sdb1
+    assert_equal "it is detached once" "1" "$(grep -c 'would have detached' <<<"${LAST_OUTPUT}")"
+    assert_equal "it is stopped once"  "1" "$(grep -c 'would have stopped' <<<"${LAST_OUTPUT}")"
+
+    assert_status "set-cache-mode of a device named twice exits 0" 0 \
+        "${BCACHEMGMT}" set-cache-mode "${COMMON[@]}" --dry-run --cache-mode none bcache0 sdb1
+    assert_output_contains "it is counted once" "1 device(s) would be changed"
+    assert_status "a device next to 'all' exits 0" 0 \
+        "${BCACHEMGMT}" set-cache-mode "${COMMON[@]}" --dry-run --cache-mode none bcache1 all
+    assert_output_contains "both devices are counted once" "2 device(s) would be changed"
+
+    assert_status "attach of a device named twice exits 0" 0 \
+        "${BCACHEMGMT}" attach "${COMMON[@]}" --dry-run --cache-mode writeback bcache1 sdc1
+    assert_equal "it is attached once" "1" "$(grep -c 'would have attached' <<<"${LAST_OUTPUT}")"
+    assert_equal "its mode is set once" "1" "$(grep -c 'would have set cache_mode' <<<"${LAST_OUTPUT}")"
+
+    assert_status "detach with an unknown last name exits 1" 1 \
+        "${BCACHEMGMT}" detach "${COMMON[@]}" --dry-run bcache0 nonsense
+    assert_output_contains "the unknown name is reported" "matches 'nonsense'"
+    assert_output_lacks "nothing is detached before that" "would have detached"
+    assert_status "set-cache-mode with an unknown last name exits 1" 1 \
+        "${BCACHEMGMT}" set-cache-mode "${COMMON[@]}" --dry-run --cache-mode none bcache0 nonsense
+    assert_output_lacks "no mode is changed before that" "would have set"
+}
+
+# The resolved list keeps the order of the arguments, and a fresh disk that
+# is given twice for "attach -B" is formatted once.
+test_target_lists() {
+    recollect
+    DEVICE_FILTER=(bcache1 sdb1 all sdc1)
+    resolve_targets
+    assert_equal "targets are unique and keep their order" "1 0" "${TARGETS[*]}"
+    BYID_KERNEL=(["ata-test-part1"]="sdb1" ["wwn-test-part1"]="sdb1")
+    DEVICE_FILTER=(bcache0 /dev/disk/by-id/ata-test-part1 wwn-test-part1 sdb1)
+    resolve_targets
+    assert_equal "registered aliases resolve to one target" "0" "${TARGETS[*]}"
+    BYID_KERNEL=()
+    DEVICE_FILTER=()
+    TARGETS=()
+
+    mkdir -p "${SYSFS_ROOT}/block/sdz/sdz1" "${SYSFS_ROOT}/block/sdy"
+    : >"${SYSFS_ROOT}/block/sdz/sdz1/partition"
+    ln -s /dev/sdz1 "${WORKDIR}/by-id-sdz1"
+    NEW_BACKING=(/dev/sdz1 /dev/sdy "${WORKDIR}/by-id-sdz1" /dev/sdy)
+    dedupe_new_backing >/dev/null
+    assert_equal "fresh disks are unique and keep their order" "/dev/sdz1 /dev/sdy" "${NEW_BACKING[*]}"
+    NEW_BACKING=(/dev/sdy)
+    LAST_OUTPUT="$(dedupe_new_backing)"
+    assert_equal "a single fresh disk is not commented on" "" "${LAST_OUTPUT}"
+    NEW_BACKING=()
+    rm -f -- "${WORKDIR}/by-id-sdz1"
+    rm -rf -- "${SYSFS_ROOT}/block/sdz" "${SYSFS_ROOT}/block/sdy"
+}
+
+# Real block-device identity is the device number, not the basename of a
+# node or symlink. Mock stat, but use the actual sysfs lookup and actual
+# partition directories; no block device or root permission is needed.
+test_fresh_target_identity() {
+    local old_sysfs="${SYSFS_ROOT}" old_live="${LIVE_SYSTEM}"
+    local fake
+    fake="$(mktemp -d "${WORKDIR}/fresh-id.XXXXXX")"
+    SYSFS_ROOT="${fake}"
+    LIVE_SYSTEM=1
+    mkdir -p "${fake}/dev/block" "${fake}/block/nvme9n1/nvme9n1p1" \
+        "${fake}/block/nvme9n1/nvme9n1p2"
+    : >"${fake}/block/nvme9n1/nvme9n1p1/partition"
+    : >"${fake}/block/nvme9n1/nvme9n1p2/partition"
+    ln -s ../../block/nvme9n1 "${fake}/dev/block/259:0"
+    ln -s ../../block/nvme9n1/nvme9n1p1 "${fake}/dev/block/259:1"
+    ln -s ../../block/nvme9n1/nvme9n1p2 "${fake}/dev/block/259:2"
+
+    # stat's hexadecimal major/minor also tests the decimal sysfs lookup.
+    stat() {
+        local arg node=""
+        for arg in "$@"; do node="${arg}"; done
+        case "${node}" in
+            /dev/nvme9n1) printf '103:0\n' ;;
+            /dev/nvme9n1p1|/alias/custom-node) printf '103:1\n' ;;
+            /other/nvme9n1p1) printf '103:2\n' ;;
+            /dev/unknown) printf '103:9\n' ;;
+            *) return 1 ;;
+        esac
+    }
+
+    assert_equal "a differently named block node resolves by device number" "nvme9n1p1" \
+        "$(kernel_name_of_path /alias/custom-node)"
+    assert_equal "an identical basename can refer to a different device" "nvme9n1p2" \
+        "$(kernel_name_of_path /other/nvme9n1p1)"
+    assert_status "a block node without a matching sysfs device is rejected" 1 \
+        kernel_name_of_path /dev/unknown
+    NEW_BACKING=(/dev/nvme9n1p1 /alias/custom-node /other/nvme9n1p1)
+    dedupe_new_backing >/dev/null
+    assert_equal "fresh nodes deduplicate by identity, not basename" \
+        "/dev/nvme9n1p1 /other/nvme9n1p1" "${NEW_BACKING[*]}"
+
+    FORCE=1
+    NEW_BACKING=(/dev/nvme9n1 /alias/custom-node)
+    assert_status "whole disk and its partition cannot both be formatted even with force" 1 \
+        dedupe_new_backing
+    NEW_BACKING=(/alias/custom-node /dev/nvme9n1)
+    assert_status "overlap is refused in either argument order" 1 dedupe_new_backing
+    NEW_BACKING=()
+    FORCE=0
+    unset -f stat
+    SYSFS_ROOT="${old_sysfs}"
+    LIVE_SYSTEM="${old_live}"
+    rm -rf -- "${fake}"
+}
+
+# A disk that shares its space with a registered bcache device has to be
+# recognized without holder links, which the kernel does not create for an
+# idle device. The fixture has none either.
+test_registered_overlap() {
+    local nvme="${SYSFS_ROOT}/block/nvme0n1"
+    local disk="${SYSFS_ROOT}/block/sdz"
+
+    : >"${nvme}/nvme0n1p1/partition"
+    assert_equal "a registered partition is found from the whole disk" "nvme0n1p1" \
+        "$(registered_overlap_of "${nvme}")"
+    assert_equal "a registered partition does not overlap with itself" "" \
+        "$(registered_overlap_of "${nvme}/nvme0n1p1")"
+    mkdir -p "${nvme}/nvme0n1p2"
+    : >"${nvme}/nvme0n1p2/partition"
+    assert_equal "a neighbouring partition is free to use" "" \
+        "$(registered_overlap_of "${nvme}/nvme0n1p2")"
+
+    mkdir -p "${disk}/sdz1"
+    : >"${disk}/sdz1/partition"
+    assert_equal "a disk with a plain partition does not overlap" "" \
+        "$(registered_overlap_of "${disk}")"
+    mkdir -p "${disk}/bcache"
+    assert_equal "a registered whole disk is found from its partition" "sdz" \
+        "$(registered_overlap_of "${disk}/sdz1")"
+
+    rm -rf -- "${SYSFS_ROOT:?}/block/sdz" "${SYSFS_ROOT:?}/block/nvme0n1/nvme0n1p2"
+    rm -f -- "${SYSFS_ROOT:?}/block/nvme0n1/nvme0n1p1/partition"
+}
+
 # Reading a multiple-choice attribute must yield the selected word, and the
 # collected state must contain what the fixture declares.
 test_collection() {
@@ -1046,6 +1188,24 @@ test_device_guards() {
         report 0 "the refusal names the holding layer" "got: ${out}"
     fi
 
+    # The same goes for a disk with an idle bcache device on a partition,
+    # which has no holder. The sysfs tree is a copy with such a partition.
+    out="$(
+        FORCE=1
+        LIVE_SYSTEM=0
+        SYSFS_ROOT="${WORKDIR}/idle-sysfs"
+        mkdir -p "${SYSFS_ROOT}/block/${loop##*/}/${loop##*/}p1/bcache"
+        : >"${SYSFS_ROOT}/block/${loop##*/}/${loop##*/}p1/partition"
+        guard_fresh_device "${loop}" "backing device" 2>&1
+    )"
+    rc="$?"
+    assert_equal "a disk with an idle bcache partition is refused even with --force" "1" "${rc}"
+    if [[ "${out}" == *"${loop##*/}p1, which is registered with bcache"* ]]; then
+        report 1 "the refusal names the bcache partition" ""
+    else
+        report 0 "the refusal names the bcache partition" "got: ${out}"
+    fi
+
     # A device carrying a filesystem must be refused by name.
     if command -v mkfs.ext4 >/dev/null 2>&1; then
         mkfs.ext4 -q "${loop}" >/dev/null 2>&1
@@ -1114,6 +1274,7 @@ main() {
     test_set_cache_mode_cache_set
     test_attach
     test_detach
+    test_duplicate_devices
 
     # The white box tests replace this shell's globals, so they run last.
     load_script
@@ -1122,6 +1283,9 @@ main() {
     test_byid_map
     test_collection
     test_byid_addressing
+    test_target_lists
+    test_fresh_target_identity
+    test_registered_overlap
     test_cache_set_dirty
     test_set_cache_mode_write
     test_attach_detach_write
